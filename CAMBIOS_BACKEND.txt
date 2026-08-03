@@ -1,0 +1,105 @@
+RETAIL INTELLIGENCE - CAMBIOS DE BACKEND
+========================================
+
+OBJETIVO
+--------
+El F8 contiene todas las reposiciones que el motor pudo ejecutar de forma
+válida. Alertas contiene únicamente necesidades que siguen pendientes después
+de construir o editar el F8.
+
+CAMBIOS PRINCIPALES
+-------------------
+1. Necesidades de reposición
+   - Las ventas repetidas del mismo producto, talle y sucursal se consolidan.
+   - Una necesidad de reposición ya no se reemplaza por una recomendación de
+     outlet. Outlet queda separado del flujo de reposición.
+
+2. Generación automática del F8
+   - Se eliminan transferencias vacías, negativas o con origen igual a destino.
+   - Se consolidan filas duplicadas.
+   - Se limita cada origen al stock físico cargado.
+   - El depósito se normaliza para que "Deposito" y "Depósito Central" sean el
+     mismo origen.
+   - Toda fila automática se valida antes de continuar el pipeline.
+   - Un F8 vacío no puede confirmarse.
+   - Una confirmación inválida devuelve HTTP 409 con un mensaje entendible.
+
+3. Alertas
+   - Se calcula: pendiente = necesario - cantidad actual del F8.
+   - Pendiente 0: no se muestra alerta.
+   - Reposición parcial: muestra necesario, repuesto y pendiente.
+   - Sin reposición: muestra necesario, 0 repuesto y pendiente.
+   - Si el usuario edita el F8, las alertas y los KPI se recalculan con las
+     cantidades actuales del borrador.
+
+4. Recomendaciones de alerta
+   - Ya no se busca una fuente normal que el motor automático debió utilizar.
+   - Solo se ofrece como acción automática excepcional stock protegido por la
+     regla de reserva de una sucursal.
+   - Si no existe esa excepción, se indica revisión manual o abastecimiento
+     externo.
+   - Si ya existe una fila automática del mismo origen, la acción aumenta la
+     cantidad de esa fila en vez de crear una fila duplicada.
+
+5. Home y detalle
+   - Los KPI de riesgo cuentan únicamente faltantes reales.
+   - El detalle usa el mismo caso guardado/recalculado que Alertas, evitando
+     motivos y recomendaciones contradictorias.
+
+ARCHIVOS IMPORTANTES MODIFICADOS
+--------------------------------
+app/engine/demand_engine.py
+app/engine/supply_engine.py
+app/engine/aggregation_engine.py
+app/services/analytics_service.py
+app/services/alert_action_service.py
+app/services/product_risk_history_service.py
+app/services/risk_detail_service.py
+app/services/f8_draft_service.py
+app/services/f8_validation_service.py
+app/output/transfer_builder.py
+app/dto/alerts_dto.py
+app/api/schemas/alert_action_schema.py
+app/api/routes/f8_draft_routes.py
+
+También se eliminó app/services/alerts_service.py porque contenía código Swift
+dentro de un archivo .py y no pertenecía al backend.
+
+INSTALACIÓN / REEMPLAZO
+-----------------------
+1. Detener FastAPI.
+2. Guardar una copia de tu archivo .env actual. Este ZIP no incluye .env.
+3. Guardar data/ y outputs/ si contienen archivos que quieras conservar.
+4. Copiar el contenido de esta carpeta sobre tu backend actual.
+5. Crear o activar el entorno virtual.
+6. Instalar dependencias:
+
+   python -m pip install -r requirements.txt
+
+7. Iniciar el backend, por ejemplo:
+
+   uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
+
+8. Ejecutar nuevamente el pipeline cargando/procesando los Excel.
+
+IMPORTANTE: los snapshots y F8 de ejecuciones anteriores conservan sus datos
+históricos. Para ver el nuevo comportamiento debe existir una ejecución nueva.
+
+BASE DE DATOS
+-------------
+No se agregaron columnas ni tablas. No hace falta una migración de base de
+datos para estos cambios.
+
+PRUEBAS
+-------
+Para instalar dependencias de desarrollo:
+
+   python -m pip install -r requirements-dev.txt
+
+Para ejecutar todas las pruebas:
+
+   python run_tests.py
+
+Resultado verificado durante la entrega: 16 pruebas aprobadas.
+También se verificó con los Excel incluidos que el F8 generado tenía 18 filas,
+31 unidades, 0 duplicados y todas sus filas eran válidas para confirmar.

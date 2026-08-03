@@ -1,0 +1,17 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+data/*.db
+data/backups/
+data/deposito/
+data/sales/
+data/stock/
+data/uploads/
+data/execution_registry.json
+outputs/
+*.log
