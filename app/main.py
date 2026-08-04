@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.db.init_db import init_db
 from app.core.v2_config import get_app_config
 from app.api.middleware import authentication_middleware
+from app.core.observability import request_context_middleware
 
 from app.api.routes import (
     home_routes,
@@ -76,6 +77,9 @@ app.add_middleware(
 
 app.middleware("http")(
     authentication_middleware
+)
+app.middleware("http")(
+    request_context_middleware
 )
 
 app.include_router(home_routes.router)

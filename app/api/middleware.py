@@ -10,6 +10,7 @@ from app.services.auth_service import get_user_from_access_token
 PUBLIC_PATHS = {
     "/",
     "/health",
+    "/health/ready",
     "/system/health",
     "/openapi.json",
     "/auth/login",

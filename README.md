@@ -196,6 +196,12 @@ totalmente cubierta; son conceptos distintos.
 
 La documentación interactiva queda disponible en `/docs`.
 
+La preparación operativa adicional se documenta en:
+
+- `docs/PILOT_V1_1.md`
+- `docs/OPERATIONS.md`
+- `docs/TS_INTEGRATION_CONTRACT.md`
+
 ## Despliegue
 
 El `Dockerfile` ejecuta primero `alembic upgrade head` y después inicia
