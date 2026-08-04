@@ -10,6 +10,7 @@ from app.api.dependencies import (
     require_permission,
 )
 from app.api.schemas.auth_schema import (
+    AdminPasswordResetResponseSchema,
     UserActiveSchema,
     UserCreateSchema,
     UserSchema,
@@ -54,6 +55,7 @@ from app.services.auth_service import (
     serialize_user,
     set_user_active,
 )
+from app.services.password_reset_service import reset_password_by_admin
 from app.services.v2_rule_service import (
     get_allocation_rules,
     get_rule_map,
@@ -137,6 +139,35 @@ def change_user_active(
                 active=payload.active,
             )
         )
+    except (PermissionError, ValueError) as error:
+        _raise_domain_error(error)
+
+
+@router.post(
+    "/users/{user_id}/reset-password",
+    response_model=AdminPasswordResetResponseSchema,
+)
+def reset_user_password(
+    user_id: int,
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    target = db.get(UserV2, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Usuario inexistente")
+    try:
+        temporary_password = reset_password_by_admin(
+            db,
+            actor=actor,
+            target=target,
+        )
+        return {
+            "message": (
+                "Contraseña temporal generada. Se mostrará solamente ahora."
+            ),
+            "temporary_password": temporary_password,
+            "user": serialize_user(target),
+        }
     except (PermissionError, ValueError) as error:
         _raise_domain_error(error)
 

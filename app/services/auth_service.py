@@ -274,6 +274,8 @@ def serialize_user(user: UserV2) -> dict:
         "branch_id": user.branch_id,
         "active": user.active,
         "protected": user.protected,
+        "must_change_password": user.must_change_password,
+        "password_reset_requested_at": user.password_reset_requested_at,
         "created_at": user.created_at,
     }
 

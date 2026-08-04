@@ -27,6 +27,8 @@ class UserSchema(BaseModel):
     branch_id: int | None
     active: bool
     protected: bool
+    must_change_password: bool
+    password_reset_requested_at: datetime | None
     created_at: datetime
 
 
@@ -67,3 +69,14 @@ class ResetPasswordSchema(BaseModel):
 
 class PasswordResetResultSchema(BaseModel):
     message: str
+
+
+class ChangePasswordSchema(BaseModel):
+    current_password: str = Field(min_length=12, max_length=200)
+    new_password: str = Field(min_length=12, max_length=200)
+
+
+class AdminPasswordResetResponseSchema(BaseModel):
+    message: str
+    temporary_password: str
+    user: UserSchema

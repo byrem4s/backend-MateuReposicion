@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, get_db
 from app.api.schemas.auth_schema import (
+    ChangePasswordSchema,
     LoginSchema,
     LogoutSchema,
     RefreshSchema,
@@ -13,11 +14,10 @@ from app.api.schemas.auth_schema import (
     ForgotPasswordResponseSchema,
     ForgotPasswordSchema,
     PasswordResetResultSchema,
-    ResetPasswordSchema,
 )
 from app.services.password_reset_service import (
+    change_password,
     request_password_reset,
-    reset_password,
 )
 from app.core.security import TokenError
 from app.db.models.v2_model import UserV2
@@ -86,15 +86,17 @@ def forgot_password(
     return request_password_reset(db, email=payload.email)
 
 
-@router.post("/reset-password", response_model=PasswordResetResultSchema)
-def change_forgotten_password(
-    payload: ResetPasswordSchema,
+@router.post("/change-password", response_model=PasswordResetResultSchema)
+def change_required_password(
+    payload: ChangePasswordSchema,
+    user: UserV2 = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     try:
-        reset_password(
+        change_password(
             db,
-            token=payload.token,
+            user=user,
+            current_password=payload.current_password,
             new_password=payload.new_password,
         )
         return {"message": "Contraseña actualizada correctamente."}

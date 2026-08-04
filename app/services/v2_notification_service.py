@@ -16,6 +16,7 @@ MANAGEMENT_ROLES = {
 }
 
 NOTIFICATION_TYPES = {
+    "PASSWORD_RESET_REQUESTED": "Solicitud de restablecimiento de contraseña",
     "SALES_REQUESTED": "Solicitud de carga de ventas",
     "SALES_UPLOADED": "Ventas cargadas",
     "PREPARATION_REQUESTED": "F8 recibido para preparar",

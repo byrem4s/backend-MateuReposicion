@@ -71,64 +71,73 @@ def test_notification_preference_is_persisted(client):
     )["enabled"] is False
 
 
-def test_password_reset_is_one_time_and_revokes_old_password(client, monkeypatch):
-    monkeypatch.setenv("PASSWORD_RESET_DEBUG", "true")
+def test_admin_assisted_password_reset_forces_password_change(client):
+    owner = _login(client).json()
+    headers = _auth(owner["access_token"])
+    branch_id = client.get("/v2/branches", headers=headers).json()[0]["id"]
+    created = client.post(
+        "/v2/users",
+        headers=headers,
+        json={
+            "email": "recovery@test.local",
+            "password": "OriginalPassword123!",
+            "first_name": "Recovery",
+            "last_name": "User",
+            "role": "BRANCH_MANAGER",
+            "branch_id": branch_id,
+        },
+    )
+    assert created.status_code == 201, created.text
+    user_id = created.json()["id"]
+
     requested = client.post(
         "/auth/forgot-password",
-        json={"email": "owner@test.local"},
+        json={"email": "recovery@test.local"},
     )
     assert requested.status_code == 200, requested.text
-    token = requested.json()["reset_token"]
-    assert token
+    assert requested.json()["reset_token"] is None
+    listed = client.get("/v2/users", headers=headers).json()
+    target = next(item for item in listed if item["id"] == user_id)
+    assert target["password_reset_requested_at"] is not None
+
+    reset = client.post(
+        f"/v2/users/{user_id}/reset-password",
+        headers=headers,
+    )
+    assert reset.status_code == 200, reset.text
+    temporary = reset.json()["temporary_password"]
+    assert len(temporary) >= 12
+    assert reset.json()["user"]["must_change_password"] is True
+
+    old_login = client.post(
+        "/auth/login",
+        json={
+            "email": "recovery@test.local",
+            "password": "OriginalPassword123!",
+        },
+    )
+    assert old_login.status_code == 401
+    login = client.post(
+        "/auth/login",
+        json={"email": "recovery@test.local", "password": temporary},
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["user"]["must_change_password"] is True
+    user_headers = _auth(login.json()["access_token"])
+    assert client.get("/v2/branches", headers=user_headers).status_code == 403
 
     changed = client.post(
-        "/auth/reset-password",
+        "/auth/change-password",
+        headers=user_headers,
         json={
-            "token": token,
-            "new_password": "NewOwnerPassword123!",
+            "current_password": temporary,
+            "new_password": "PermanentPassword123!",
         },
     )
     assert changed.status_code == 200, changed.text
-    assert _login(client).status_code == 401
-    assert _login(client, "NewOwnerPassword123!").status_code == 200
-    reused = client.post(
-        "/auth/reset-password",
-        json={
-            "token": token,
-            "new_password": "AnotherPassword123!",
-        },
-    )
-    assert reused.status_code == 422
-
-
-def test_password_reset_uses_resend_https_api(client, monkeypatch):
-    sent = {}
-
-    class SuccessfulResponse:
-        def raise_for_status(self):
-            return None
-
-    def fake_post(url, **kwargs):
-        sent["url"] = url
-        sent.update(kwargs)
-        return SuccessfulResponse()
-
-    monkeypatch.setenv("PASSWORD_RESET_DEBUG", "false")
-    monkeypatch.setenv("RESEND_API_KEY", "re_test_key")
-    monkeypatch.setenv("RESEND_FROM", "MATEU <no-reply@mateu.test>")
-    monkeypatch.setattr(
-        "app.services.password_reset_service.httpx.post",
-        fake_post,
-    )
-    response = client.post(
-        "/auth/forgot-password",
-        json={"email": "owner@test.local"},
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["reset_token"] is None
-    assert sent["url"] == "https://api.resend.com/emails"
-    assert sent["json"]["to"] == ["owner@test.local"]
-    assert sent["headers"]["Authorization"] == "Bearer re_test_key"
+    me = client.get("/auth/me", headers=user_headers)
+    assert me.status_code == 200
+    assert me.json()["must_change_password"] is False
 
 
 def test_customer_request_reserves_stock_and_origin_can_approve(client):

@@ -74,6 +74,8 @@ class UserV2(Base):
     )
     active = Column(Boolean, nullable=False, default=True)
     protected = Column(Boolean, nullable=False, default=False)
+    must_change_password = Column(Boolean, nullable=False, default=False)
+    password_reset_requested_at = Column(DateTime(timezone=True), nullable=True)
     token_version = Column(Integer, nullable=False, default=1)
     created_by_id = Column(
         Integer,

@@ -16,7 +16,6 @@ PUBLIC_PATHS = {
     "/auth/refresh",
     "/auth/logout",
     "/auth/forgot-password",
-    "/auth/reset-password",
 }
 
 PUBLIC_PREFIXES = (
@@ -52,6 +51,7 @@ async def authentication_middleware(
         user = get_user_from_access_token(db, token)
         request.state.current_user_id = user.id
         request.state.current_user_role = user.role
+        request.state.must_change_password = user.must_change_password
     except TokenError as error:
         return JSONResponse(
             status_code=401,
@@ -60,6 +60,18 @@ async def authentication_middleware(
         )
     finally:
         db.close()
+
+    if (
+        request.state.must_change_password
+        and normalized_path
+        not in {"/auth/me", "/auth/change-password", "/auth/logout"}
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": "Debés cambiar la contraseña temporal para continuar"
+            },
+        )
 
     if (
         not path.startswith("/v2/")

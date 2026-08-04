@@ -1,24 +1,21 @@
-from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
+from datetime import datetime, timezone
 import secrets
-import smtplib
+import string
 
-import httpx
 from sqlalchemy.orm import Session
 
-from app.core.security import hash_password, hash_token
-from app.core.v2_config import get_app_config
-from app.db.models.v2_model import (
-    PasswordResetTokenV2,
-    RefreshSessionV2,
-    UserV2,
-)
+from app.core.authorization import UserRole
+from app.core.security import hash_password, verify_password
+from app.db.models.v2_model import RefreshSessionV2, UserV2
+from app.services.audit_service import record_audit
 from app.services.auth_service import normalize_email
+from app.services.v2_notification_service import notify_roles
 
 
 GENERIC_MESSAGE = (
-    "Si el correo corresponde a un usuario activo, vas a recibir "
-    "las instrucciones para restablecer la contraseña."
+    "Si el correo corresponde a un usuario activo, la solicitud fue enviada "
+    "a los administradores. Comunicate con ellos para recibir una contraseña "
+    "temporal."
 )
 
 
@@ -31,114 +28,127 @@ def request_password_reset(db: Session, *, email: str) -> dict:
         )
         .first()
     )
-    if user is None:
+    if user is None or user.role == UserRole.SYSTEM_OWNER.value:
         return {"message": GENERIC_MESSAGE, "reset_token": None}
 
-    now = datetime.now(timezone.utc)
-    (
-        db.query(PasswordResetTokenV2)
-        .filter(
-            PasswordResetTokenV2.user_id == user.id,
-            PasswordResetTokenV2.used_at.is_(None),
+    if user.password_reset_requested_at is None:
+        now = datetime.now(timezone.utc)
+        user.password_reset_requested_at = now
+        notify_roles(
+            db,
+            roles={
+                UserRole.SYSTEM_OWNER.value,
+                UserRole.COMPANY_ADMIN.value,
+            },
+            notification_type="PASSWORD_RESET_REQUESTED",
+            title="Solicitud de contraseña",
+            message=(
+                f"{user.first_name} {user.last_name} ({user.email}) "
+                "solicitó restablecer su contraseña."
+            ),
+            severity="WARNING",
+            dedupe_suffix=(
+                f"password-reset-request:{user.id}:{int(now.timestamp())}"
+            ),
         )
-        .update({PasswordResetTokenV2.used_at: now}, synchronize_session=False)
-    )
-    token = secrets.token_urlsafe(36)
-    config = get_app_config()
-    db.add(
-        PasswordResetTokenV2(
-            user_id=user.id,
-            token_hash=hash_token(token),
-            expires_at=now + timedelta(minutes=config.password_reset_minutes),
+        record_audit(
+            db,
+            actor_user_id=user.id,
+            action="PASSWORD_RESET_REQUESTED",
+            entity_type="USER",
+            entity_id=user.id,
         )
-    )
-    db.commit()
+        db.commit()
 
-    if config.resend_api_key and config.resend_from:
-        _send_reset_email_resend(user.email, token)
-    elif config.smtp_host and config.smtp_from:
-        _send_reset_email_smtp(user.email, token)
-
-    return {
-        "message": GENERIC_MESSAGE,
-        "reset_token": token if config.password_reset_debug else None,
-    }
+    return {"message": GENERIC_MESSAGE, "reset_token": None}
 
 
-def reset_password(
+def reset_password_by_admin(
     db: Session,
     *,
-    token: str,
+    actor: UserV2,
+    target: UserV2,
+) -> str:
+    actor_role = UserRole(actor.role)
+    target_role = UserRole(target.role)
+    if target.protected or target_role == UserRole.SYSTEM_OWNER:
+        raise PermissionError(
+            "La contraseña del propietario no puede restablecerse desde usuarios"
+        )
+    if actor_role == UserRole.COMPANY_ADMIN and target_role not in {
+        UserRole.BRANCH_MANAGER,
+        UserRole.WAREHOUSE,
+    }:
+        raise PermissionError(
+            "Los jefes sólo pueden restablecer encargados y depósito"
+        )
+    if actor_role not in {
+        UserRole.SYSTEM_OWNER,
+        UserRole.COMPANY_ADMIN,
+    }:
+        raise PermissionError("No tenés permiso para restablecer contraseñas")
+    if not target.active:
+        raise ValueError("La cuenta debe estar activa")
+
+    temporary_password = _temporary_password()
+    now = datetime.now(timezone.utc)
+    target.password_hash = hash_password(temporary_password)
+    target.must_change_password = True
+    target.password_reset_requested_at = None
+    target.token_version += 1
+    _revoke_sessions(db, target.id, now)
+    record_audit(
+        db,
+        actor_user_id=actor.id,
+        action="PASSWORD_RESET_BY_ADMIN",
+        entity_type="USER",
+        entity_id=target.id,
+        payload={"forced_change": True},
+    )
+    db.commit()
+    db.refresh(target)
+    return temporary_password
+
+
+def change_password(
+    db: Session,
+    *,
+    user: UserV2,
+    current_password: str,
     new_password: str,
 ) -> None:
-    now = datetime.now(timezone.utc)
-    row = (
-        db.query(PasswordResetTokenV2)
-        .filter(
-            PasswordResetTokenV2.token_hash == hash_token(token),
-            PasswordResetTokenV2.used_at.is_(None),
-            PasswordResetTokenV2.expires_at > now,
-        )
-        .first()
-    )
-    if row is None:
-        raise ValueError("El código es inválido o venció")
-    user = db.get(UserV2, row.user_id)
-    if user is None or not user.active:
-        raise ValueError("El usuario ya no está activo")
+    if not verify_password(current_password, user.password_hash):
+        raise ValueError("La contraseña temporal no es correcta")
+    if current_password == new_password:
+        raise ValueError("La contraseña nueva debe ser diferente")
+
     user.password_hash = hash_password(new_password)
-    user.token_version += 1
-    row.used_at = now
+    user.must_change_password = False
+    user.password_reset_requested_at = None
+    record_audit(
+        db,
+        actor_user_id=user.id,
+        action="PASSWORD_CHANGED",
+        entity_type="USER",
+        entity_id=user.id,
+        payload={"required_change": True},
+    )
+    db.commit()
+    db.refresh(user)
+
+
+def _temporary_password() -> str:
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    body = "".join(secrets.choice(alphabet) for _ in range(12))
+    return f"Mt!{body}7"
+
+
+def _revoke_sessions(db: Session, user_id: int, now: datetime) -> None:
     (
         db.query(RefreshSessionV2)
         .filter(
-            RefreshSessionV2.user_id == user.id,
+            RefreshSessionV2.user_id == user_id,
             RefreshSessionV2.revoked_at.is_(None),
         )
         .update({RefreshSessionV2.revoked_at: now}, synchronize_session=False)
     )
-    db.commit()
-
-
-def _send_reset_email_resend(destination: str, token: str) -> None:
-    config = get_app_config()
-    response = httpx.post(
-        "https://api.resend.com/emails",
-        headers={
-            "Authorization": f"Bearer {config.resend_api_key}",
-            "Content-Type": "application/json",
-            "Idempotency-Key": f"password-reset-{hash_token(token)[:32]}",
-        },
-        json={
-            "from": config.resend_from,
-            "to": [destination],
-            "subject": "Recuperación de contraseña de MATEU",
-            "text": (
-                "Usá este código en la app MATEU para crear una "
-                "contraseña nueva:\n\n"
-                f"{token}\n\n"
-                f"El código vence en {config.password_reset_minutes} minutos."
-            ),
-        },
-        timeout=15,
-    )
-    response.raise_for_status()
-
-
-def _send_reset_email_smtp(destination: str, token: str) -> None:
-    config = get_app_config()
-    message = EmailMessage()
-    message["Subject"] = "Recuperación de contraseña de MATEU"
-    message["From"] = config.smtp_from
-    message["To"] = destination
-    message.set_content(
-        "Usá este código en la app MATEU para crear una contraseña nueva:\n\n"
-        f"{token}\n\n"
-        f"El código vence en {config.password_reset_minutes} minutos."
-    )
-    with smtplib.SMTP(config.smtp_host, config.smtp_port, timeout=15) as server:
-        if config.smtp_use_tls:
-            server.starttls()
-        if config.smtp_username and config.smtp_password:
-            server.login(config.smtp_username, config.smtp_password)
-        server.send_message(message)
