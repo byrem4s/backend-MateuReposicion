@@ -1739,7 +1739,9 @@ def build_result_workbook(db: Session, batch: ExcelBatchV2) -> bytes:
     period_to_row = summary.max_row + 1
     summary.append(["PERIODO_HASTA", batch.period_to])
     stock_snapshot_row = summary.max_row + 1
-    summary.append(["FECHA_CORTE_STOCK", batch.stock_snapshot_at])
+    summary.append(
+        ["FECHA_CORTE_STOCK", _excel_datetime(batch.stock_snapshot_at)]
+    )
     summary.append(["VERSION_ALGORITMO", ALGORITHM_VERSION])
 
     for sheet in workbook.worksheets:
@@ -1755,6 +1757,17 @@ def build_result_workbook(db: Session, batch: ExcelBatchV2) -> bytes:
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()
+
+
+def _excel_datetime(value: datetime | None) -> datetime | None:
+    """Excel solo admite datetimes sin zona horaria.
+
+    PostgreSQL conserva `tzinfo`, mientras SQLite suele descartarlo. Por eso
+    este error solo aparecía en producción al exportar el F8.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _read_sales_rows(

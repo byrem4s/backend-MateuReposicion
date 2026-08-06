@@ -1,7 +1,26 @@
 import io
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+
+from app.services.excel_batch_service import _excel_datetime
+
+
+def test_excel_datetime_removes_timezone_without_changing_instant():
+    source = datetime(
+        2026,
+        8,
+        6,
+        17,
+        30,
+        tzinfo=timezone(timedelta(hours=-3)),
+    )
+
+    converted = _excel_datetime(source)
+
+    assert converted == datetime(2026, 8, 6, 20, 30)
+    assert converted.tzinfo is None
 
 
 def _login(client, email="owner@test.local", password="OwnerPassword123!"):
