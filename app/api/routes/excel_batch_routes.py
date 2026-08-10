@@ -37,8 +37,10 @@ from app.services.excel_batch_service import (
     get_batch_for_actor,
     get_template_workbook,
     import_sales_file,
+    import_catalog_file,
     import_stock_file,
     add_f8_recommendation,
+    accept_f8,
     list_f8_recommendations,
     manual_f8_options,
     remove_f8_recommendation,
@@ -221,6 +223,34 @@ async def upload_stock(
 
 
 @router.post(
+    "/{batch_id}/catalog",
+    response_model=ExcelUploadSchema,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_catalog(
+    batch_id: int,
+    file: UploadFile = File(...),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        content = await file.read(MAX_FILE_BYTES + 1)
+        upload = import_catalog_file(
+            db,
+            actor=actor,
+            batch=batch,
+            filename=file.filename or "maestro_productos.xlsx",
+            content=content,
+        )
+        return _find_serialized_upload(db, batch, upload.id)
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+    finally:
+        await file.close()
+
+
+@router.post(
     "/{batch_id}/analyze",
     response_model=ExcelBatchAnalysisSchema,
     status_code=status.HTTP_201_CREATED,
@@ -270,6 +300,32 @@ def distribute_batch_result(
             "batch": serialize_batch(db, batch),
             **result,
         }
+    except (
+        LookupError,
+        PermissionError,
+        RuntimeError,
+        ValueError,
+    ) as error:
+        _raise_error(error)
+
+
+@router.post(
+    "/{batch_id}/accept",
+    response_model=ExcelBatchSchema,
+)
+def accept_batch_f8(
+    batch_id: int,
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(
+            db,
+            actor=actor,
+            batch_id=batch_id,
+        )
+        accepted = accept_f8(db, actor=actor, batch=batch)
+        return serialize_batch(db, accepted)
     except (
         LookupError,
         PermissionError,

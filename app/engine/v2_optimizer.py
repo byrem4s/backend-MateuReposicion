@@ -2,7 +2,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 
-ALGORITHM_VERSION = "2.2.0"
+ALGORITHM_VERSION = "2.3.0"
 
 
 @dataclass(frozen=True)
@@ -15,8 +15,11 @@ class AllocationRules:
     reserve_demand_horizon_days: int = 3
     reserve_low_expected_units_threshold: float = 1.0
     anti_ping_pong_days: int = 7
+    allocation_objective: str = "BALANCED"
 
     def __post_init__(self):
+        if self.allocation_objective not in {"BALANCED", "PRIORITY", "LOGISTICS"}:
+            raise ValueError("Objetivo de asignaciÃ³n invÃ¡lido")
         if not self.depot_first:
             raise ValueError("V2 requiere prioridad del depósito")
         if self.depot_reserve != 0:
@@ -56,6 +59,7 @@ class SupplyPosition:
     outbound_stock: int = 0
     daily_demand_rate: float = 0
     is_depot: bool = False
+    reserve_horizon_days: float | None = None
 
     @property
     def operational_stock(self) -> int:
@@ -195,7 +199,10 @@ def optimize_replenishment(
             ]
             while available > 0 and eligible_needs:
                 progressed = False
-                for need in eligible_needs:
+                allocation_order = eligible_needs
+                if rules.allocation_objective in {"PRIORITY", "LOGISTICS"}:
+                    allocation_order = eligible_needs[:1]
+                for need in allocation_order:
                     need_id = _need_id(need)
                     if residual[need_id] <= 0:
                         continue
@@ -322,7 +329,11 @@ def _donor_reserve(
         return rules.depot_reserve
     expected_units = (
         source.daily_demand_rate
-        * rules.reserve_demand_horizon_days
+        * (
+            source.reserve_horizon_days
+            if source.reserve_horizon_days is not None
+            else rules.reserve_demand_horizon_days
+        )
     )
     if (
         source.daily_demand_rate < rules.low_demand_daily_threshold

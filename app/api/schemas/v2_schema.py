@@ -1,10 +1,22 @@
 from datetime import date, datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
-class BranchCreateSchema(BaseModel):
+class WorkingDaysMixin(BaseModel):
+    @field_validator("working_days", check_fields=False)
+    @classmethod
+    def validate_working_days(cls, value):
+        if value is None:
+            return value
+        normalized = sorted(set(value))
+        if not normalized or any(day < 0 or day > 6 for day in normalized):
+            raise ValueError("working_days debe contener dÃ­as Ãºnicos entre 0 y 6")
+        return normalized
+
+
+class BranchCreateSchema(WorkingDaysMixin):
     code: str = Field(min_length=1, max_length=80)
     name: str = Field(min_length=1, max_length=160)
     is_depot: bool = False
@@ -26,7 +38,7 @@ class BranchCreateSchema(BaseModel):
     return_block_days: int = Field(default=7, ge=0, le=7)
 
 
-class BranchUpdateSchema(BaseModel):
+class BranchUpdateSchema(WorkingDaysMixin):
     name: str | None = Field(default=None, min_length=1, max_length=160)
     is_selling: bool | None = None
     business_group: str | None = Field(default=None, max_length=40)
@@ -98,6 +110,7 @@ class SupplyPositionSchema(BaseModel):
     outbound_stock: int = Field(default=0, ge=0)
     daily_demand_rate: float = Field(default=0, ge=0)
     is_depot: bool = False
+    reserve_horizon_days: float | None = Field(default=None, ge=0)
 
 
 class RecentTransferSchema(BaseModel):

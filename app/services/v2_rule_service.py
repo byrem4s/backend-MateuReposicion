@@ -15,6 +15,7 @@ ALLOCATION_RULE_KEYS = {
     "reserve_demand_horizon_days",
     "reserve_low_expected_units_threshold",
     "anti_ping_pong_days",
+    "allocation_objective",
 }
 
 
@@ -49,6 +50,9 @@ def get_allocation_rules(db: Session) -> AllocationRules:
         anti_ping_pong_days=int(
             values.get("anti_ping_pong_days", 7)
         ),
+        allocation_objective=str(
+            values.get("allocation_objective", "BALANCED")
+        ).upper(),
     )
 
 
@@ -59,6 +63,7 @@ def update_rule(
     key: str,
     value,
 ) -> BusinessRuleV2:
+    _validate_operational_rule(key, value)
     row = db.get(BusinessRuleV2, key)
     if row is None:
         if key not in DEFAULT_RULES:
@@ -93,3 +98,19 @@ def update_rule(
     db.commit()
     db.refresh(row)
     return row
+
+
+def _validate_operational_rule(key: str, value) -> None:
+    if key == "shipment_weekdays":
+        if not isinstance(value, list):
+            raise ValueError("shipment_weekdays debe ser una lista")
+        try:
+            normalized = {int(day) for day in value}
+        except (TypeError, ValueError) as error:
+            raise ValueError("Los dÃ­as de flete deben ser enteros") from error
+        if not normalized or any(day < 0 or day > 6 for day in normalized):
+            raise ValueError("Los dÃ­as de flete deben estar entre 0 y 6")
+    if key in {"coverage_freight_cycles", "history_periods"} and int(value) < 1:
+        raise ValueError(f"{key} debe ser mayor que cero")
+    if key == "history_half_life_periods" and float(value) <= 0:
+        raise ValueError("history_half_life_periods debe ser positivo")

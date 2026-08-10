@@ -12,6 +12,7 @@ from app.db.models.v2_model import (
 )
 from app.services.audit_service import record_audit
 from app.services.v2_notification_service import notify_branch_managers
+from app.services.v2_rule_service import get_rule_map
 
 
 EDITABLE_STATUSES = {
@@ -74,7 +75,8 @@ def create_transfer(
         requested_quantity=requested_quantity,
         request_note=request_note.strip() if request_note else None,
         estimated_delivery_date=(
-            estimated_delivery_date or _default_delivery_date()
+            estimated_delivery_date
+            or _default_delivery_date(db, origin_branch_id)
         ),
         created_by_id=actor.id,
     )
@@ -645,14 +647,21 @@ def _notify_customer_request(
     db.commit()
 
 
-def _default_delivery_date() -> date:
-    pickup = _next_freight_date(date.today())
-    return _next_freight_date(pickup + timedelta(days=1))
+def _default_delivery_date(db: Session, origin_branch_id: int) -> date:
+    raw_weekdays = get_rule_map(db).get("shipment_weekdays", [0, 2, 4])
+    weekdays = {int(day) for day in raw_weekdays}
+    if not weekdays or any(day < 0 or day > 6 for day in weekdays):
+        raise ValueError("La configuraciÃ³n de dÃ­as de flete es invÃ¡lida")
+    origin = _require_branch(db, origin_branch_id)
+    first_leg = _next_freight_date(date.today(), weekdays)
+    if origin.is_depot:
+        return first_leg
+    return _next_freight_date(first_leg + timedelta(days=1), weekdays)
 
 
-def _next_freight_date(start: date) -> date:
+def _next_freight_date(start: date, weekdays: set[int]) -> date:
     value = start
-    while value.weekday() not in {0, 2, 4}:
+    while value.weekday() not in weekdays:
         value += timedelta(days=1)
     return value
 

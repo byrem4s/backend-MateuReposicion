@@ -60,11 +60,17 @@ class ExcelBatchSchema(BaseModel):
     missing_branch_codes: list[str]
     has_stock_snapshot: bool
     stock_snapshot_at: datetime | None
+    has_catalog_snapshot: bool
+    catalog_snapshot_at: datetime | None
     run_id: int | None
     error_summary: str | None
     created_by_id: int
     created_at: datetime
     completed_at: datetime | None
+    f8_revision: int
+    accepted_revision: int | None
+    accepted_at: datetime | None
+    accepted_by_id: int | None
     distributed_at: datetime | None
     distributed_by_id: int | None
     updated_at: datetime

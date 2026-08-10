@@ -135,6 +135,26 @@ def test_scarcity_is_fair_and_deterministic_for_any_input_order():
     assert outputs.pop() == (("A", 2), ("B", 2), ("C", 1))
 
 
+def test_priority_objective_completes_highest_need_before_splitting():
+    result = optimize_replenishment(
+        needs=[need("A", 4), need("B", 4), need("C", 4)],
+        supplies=[
+            SupplyPosition(
+                branch="DEPOSITO",
+                sku="SKU-1",
+                size="42",
+                physical_stock=5,
+                is_depot=True,
+            )
+        ],
+        rules=AllocationRules(allocation_objective="PRIORITY"),
+    )
+    assert [
+        (item.destination, item.quantity)
+        for item in result.recommendations
+    ] == [("A", 4), ("B", 1)]
+
+
 def test_branch_is_used_only_after_depot_is_exhausted():
     result = optimize_replenishment(
         needs=[need("A", 5)],

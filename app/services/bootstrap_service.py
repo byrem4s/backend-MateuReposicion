@@ -47,6 +47,14 @@ DEFAULT_RULES = {
         7,
         "Cobertura objetivo para calcular la reposición desde ventas.",
     ),
+    "coverage_freight_cycles": (
+        3,
+        "Cantidad de prÃ³ximos fletes que debe cubrir la reposiciÃ³n.",
+    ),
+    "allocation_objective": (
+        "BALANCED",
+        "Objetivo de reparto: BALANCED, PRIORITY o LOGISTICS.",
+    ),
     "reserve_demand_horizon_days": (
         3,
         "Horizonte típico entre dos movimientos de flete para evaluar reserva.",
@@ -55,8 +63,16 @@ DEFAULT_RULES = {
         1.0,
         "Demanda esperada máxima del donante para conservar una sola unidad.",
     ),
+    "history_periods": (
+        8,
+        "Cantidad mÃ¡xima de perÃ­odos histÃ³ricos usados para suavizar demanda.",
+    ),
+    "history_half_life_periods": (
+        2,
+        "Vida media en perÃ­odos del promedio histÃ³rico ponderado.",
+    ),
     "algorithm_version": (
-        "2.2.0",
+        "2.3.0",
         "Versión activa del motor determinista de reposición.",
     ),
     "branch_catalog_version": (
@@ -78,7 +94,8 @@ def bootstrap_v2() -> None:
             or current_catalog_version.value != BRANCH_CATALOG_VERSION
         )
         for key, (value, description) in DEFAULT_RULES.items():
-            if db.get(BusinessRuleV2, key) is None:
+            existing_rule = db.get(BusinessRuleV2, key)
+            if existing_rule is None:
                 db.add(
                     BusinessRuleV2(
                         key=key,
@@ -86,6 +103,9 @@ def bootstrap_v2() -> None:
                         description=description,
                     )
                 )
+            elif key == "algorithm_version" and existing_rule.value != value:
+                existing_rule.value = value
+                existing_rule.version += 1
 
         if sync_catalog:
             for item in BRANCH_CATALOG:

@@ -9,6 +9,7 @@ import unicodedata
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -26,6 +27,7 @@ from app.db.models.v2_model import (
     AnalysisRunV2,
     BranchV2,
     ExcelBatchV2,
+    ExcelCatalogRowV2,
     ExcelSaleRowV2,
     ExcelStockRowV2,
     ExcelUploadV2,
@@ -116,12 +118,13 @@ HEADER_ALIASES = {
     "sku": {
         "SKU",
         "COD_BARRA",
+        "CODIGO_DE_BARRAS",
         "CODIGO",
         "CODIGO_ARTICULO",
         "ARTICULO",
         "BARCODE",
     },
-    "size": {"TALLE", "TALLA", "SIZE"},
+    "size": {"TALLE", "TALLES", "TALLA", "SIZE"},
     "size_system": {
         "SISTEMA_TALLE",
         "SISTEMA_DE_TALLE",
@@ -136,7 +139,10 @@ HEADER_ALIASES = {
         "UNIDADES_VENDIDAS",
         "VENTAS",
         "VENDIDO",
+        "CANTIDAD",
     },
+    "sales_amount": {"IMPORTE", "MONTO", "TOTAL_VENTA"},
+    "item_id": {"ID_ITEM", "ID_ARTICULO", "ARTICULO_ID", "ARTICULO"},
     "days_with_stock": {
         "DIAS_CON_STOCK",
         "DIAS_STOCK",
@@ -148,6 +154,7 @@ HEADER_ALIASES = {
         "STOCK_FISICO",
         "STOCK_ACTUAL",
         "DISPONIBLE",
+        "STK",
     },
     "reserved_stock": {"STOCK_RESERVADO", "RESERVADO"},
     "inbound_stock": {
@@ -162,10 +169,26 @@ HEADER_ALIASES = {
     },
     "brand": {"MARCA", "BRAND"},
     "category": {"CATEGORIA", "RUBRO", "CATEGORY"},
-    "discipline": {"DISCIPLINA", "LINEA"},
-    "gender": {"GENERO", "SEXO", "GENDER"},
-    "group_1": {"GRUPO_1", "GRUPO1", "GROUP_1", "GROUP1"},
-    "group_2": {"GRUPO_2", "GRUPO2", "GROUP_2", "GROUP2"},
+    "discipline": {"DISCIPLINA", "LINEA", "DSPL"},
+    "gender": {"GENERO", "SEXO", "GENDER", "S_RB"},
+    "group_1": {
+        "GRUPO_1",
+        "GRUPO1",
+        "GROUP_1",
+        "GROUP1",
+        "G_1",
+    },
+    "group_2": {
+        "GRUPO_2",
+        "GRUPO2",
+        "GROUP_2",
+        "GROUP2",
+        "G_2",
+    },
+    "group_3": {"GRUPO_3", "GRUPO3", "GROUP_3", "GROUP3", "G_3"},
+    "price_list": {"LISTA", "LISTA_PRECIO", "LST"},
+    "retail_price": {"PVP", "PRECIO", "PRECIO_VENTA"},
+    "days_since_last_sale": {"DDUV", "DIAS_DESDE_ULTIMA_VENTA"},
     "description": {"DESCRIPCION", "DESCRIPCION_ARTICULO", "DETALLE"},
     "snapshot_at": {"FECHA_CORTE", "FECHA_STOCK", "STOCK_AL"},
     "period_from": {
@@ -333,7 +356,7 @@ def import_sales_file(
         )
         scope_key = f"SALES:{selected_branch.code}"
 
-    raw_rows, file_hash = _read_sales_rows(
+    raw_rows, file_hash, warnings = _read_sales_rows(
         db,
         filename=filename,
         content=content,
@@ -374,6 +397,7 @@ def import_sales_file(
         file_hash=file_hash,
         row_count=len(raw_rows),
     )
+    upload.errors = warnings
     if selected_branch is None:
         db.query(ExcelSaleRowV2).filter(
             ExcelSaleRowV2.batch_id == batch.id
@@ -390,10 +414,14 @@ def import_sales_file(
                 batch_id=batch.id,
                 upload_id=upload.id,
                 branch_id=row["branch"].id,
+                source_item_id=row["source_item_id"],
                 sku=row["sku"],
                 size=row["size"],
                 size_system=row["size_system"],
                 units_sold=row["units_sold"],
+                gross_units_sold=row["gross_units_sold"],
+                returned_units=row["returned_units"],
+                net_sales_amount=row["net_sales_amount"],
                 days_with_stock=row["days_with_stock"],
                 brand=row["brand"],
                 category=row["category"],
@@ -401,6 +429,10 @@ def import_sales_file(
                 gender=row["gender"],
                 group_1=row["group_1"],
                 group_2=row["group_2"],
+                group_3=row["group_3"],
+                price_list=row["price_list"],
+                retail_price=row["retail_price"],
+                days_since_last_sale=row["days_since_last_sale"],
                 description=row["description"],
                 source_row=row["source_row"],
             )
@@ -470,6 +502,7 @@ def import_stock_file(
                 batch_id=batch.id,
                 upload_id=upload.id,
                 branch_id=row["branch"].id,
+                source_item_id=row["source_item_id"],
                 sku=row["sku"],
                 size=row["size"],
                 size_system=row["size_system"],
@@ -483,11 +516,68 @@ def import_stock_file(
                 gender=row["gender"],
                 group_1=row["group_1"],
                 group_2=row["group_2"],
+                group_3=row["group_3"],
+                price_list=row["price_list"],
+                retail_price=row["retail_price"],
+                days_since_last_sale=row["days_since_last_sale"],
                 description=row["description"],
                 source_row=row["source_row"],
             )
         )
     batch.stock_snapshot_at = snapshot_at or datetime.now(timezone.utc)
+    _invalidate_analysis(batch)
+    _refresh_batch_status(db, batch)
+    _audit_upload(db, actor, batch, upload)
+    db.commit()
+    db.refresh(upload)
+    return upload
+
+
+def import_catalog_file(
+    db: Session,
+    *,
+    actor: UserV2,
+    batch: ExcelBatchV2,
+    filename: str,
+    content: bytes,
+) -> ExcelUploadV2:
+    """Importa el maestro agregado de TS sin multiplicarlo por talle/local.
+
+    Este archivo enriquece el anÃ¡lisis comercial, pero no reemplaza el stock
+    por variante que el motor necesita para prometer movimientos fÃ­sicos.
+    """
+    _require_manager(actor)
+    if batch.status == "PROCESSING":
+        raise RuntimeError("El lote se estÃ¡ procesando")
+    if batch.distributed_at is not None:
+        raise RuntimeError("El F8 ya fue distribuido")
+    rows, file_hash, snapshot_at = _read_catalog_rows(
+        filename=filename,
+        content=content,
+    )
+    upload = _replace_upload(
+        db,
+        batch=batch,
+        actor=actor,
+        file_type="CATALOG",
+        scope_key="CATALOG:ALL",
+        branch=None,
+        filename=filename,
+        file_hash=file_hash,
+        row_count=len(rows),
+    )
+    db.query(ExcelCatalogRowV2).filter(
+        ExcelCatalogRowV2.batch_id == batch.id
+    ).delete(synchronize_session=False)
+    for row in rows:
+        db.add(
+            ExcelCatalogRowV2(
+                batch_id=batch.id,
+                upload_id=upload.id,
+                **row,
+            )
+        )
+    batch.catalog_snapshot_at = snapshot_at or datetime.now(timezone.utc)
     _invalidate_analysis(batch)
     _refresh_batch_status(db, batch)
     _audit_upload(db, actor, batch, upload)
@@ -559,6 +649,10 @@ def analyze_batch(
         batch.run_id = run.id
         batch.status = "COMPLETED"
         batch.completed_at = datetime.now(timezone.utc)
+        batch.f8_revision = max(batch.f8_revision or 0, 0) + 1
+        batch.accepted_revision = None
+        batch.accepted_at = None
+        batch.accepted_by_id = None
         batch.analysis_snapshot = {
             "metrics": metrics,
             "details": detail_rows,
@@ -619,6 +713,13 @@ def distribute_batch(
     if batch.status != "COMPLETED" or batch.run_id is None:
         raise RuntimeError(
             "Primero generá y revisá el F8 antes de distribuirlo"
+        )
+    if (
+        batch.accepted_at is None
+        or batch.accepted_revision != batch.f8_revision
+    ):
+        raise RuntimeError(
+            "Aceptá el F8 vigente antes de distribuirlo"
         )
 
     recommendations = (
@@ -791,11 +892,20 @@ def serialize_batch(db: Session, batch: ExcelBatchV2) -> dict:
             for item in uploads
         ),
         "stock_snapshot_at": batch.stock_snapshot_at,
+        "has_catalog_snapshot": any(
+            item.file_type == "CATALOG" and item.status == "VALID"
+            for item in uploads
+        ),
+        "catalog_snapshot_at": batch.catalog_snapshot_at,
         "run_id": batch.run_id,
         "error_summary": batch.error_summary,
         "created_by_id": batch.created_by_id,
         "created_at": batch.created_at,
         "completed_at": batch.completed_at,
+        "f8_revision": batch.f8_revision or 0,
+        "accepted_revision": batch.accepted_revision,
+        "accepted_at": batch.accepted_at,
+        "accepted_by_id": batch.accepted_by_id,
         "distributed_at": batch.distributed_at,
         "distributed_by_id": batch.distributed_by_id,
         "updated_at": batch.updated_at,
@@ -834,6 +944,32 @@ def list_f8_recommendations(
     return _serialize_f8_recommendations(db, batch)
 
 
+def accept_f8(
+    db: Session,
+    *,
+    actor: UserV2,
+    batch: ExcelBatchV2,
+) -> ExcelBatchV2:
+    _require_manager(actor)
+    _require_completed_batch(batch)
+    if batch.distributed_at is not None:
+        raise RuntimeError("El F8 ya fue distribuido")
+    batch.accepted_at = datetime.now(timezone.utc)
+    batch.accepted_by_id = actor.id
+    batch.accepted_revision = batch.f8_revision
+    record_audit(
+        db,
+        actor_user_id=actor.id,
+        action="F8_ACCEPTED",
+        entity_type="EXCEL_BATCH",
+        entity_id=batch.id,
+        payload={"f8_revision": batch.f8_revision},
+    )
+    db.commit()
+    db.refresh(batch)
+    return batch
+
+
 def delete_draft_batch(
     db: Session,
     *,
@@ -854,6 +990,9 @@ def delete_draft_batch(
     ).delete(synchronize_session=False)
     db.query(ExcelStockRowV2).filter(
         ExcelStockRowV2.batch_id == batch.id
+    ).delete(synchronize_session=False)
+    db.query(ExcelCatalogRowV2).filter(
+        ExcelCatalogRowV2.batch_id == batch.id
     ).delete(synchronize_session=False)
     if upload_ids:
         db.query(ExcelUploadV2).filter(
@@ -1063,6 +1202,7 @@ def add_f8_recommendation(
         )
         batch.analysis_snapshot = {**snapshot, "details": details}
     _sync_need_snapshot(db, batch, (destination.code, sku, size))
+    _mark_f8_changed(batch)
     record_audit(
         db,
         actor_user_id=actor.id,
@@ -1113,6 +1253,7 @@ def update_f8_recommendation(
     )
     db.flush()
     _sync_edited_need(db, batch, recommendation)
+    _mark_f8_changed(batch)
     record_audit(
         db,
         actor_user_id=actor.id,
@@ -1162,6 +1303,7 @@ def remove_f8_recommendation(
     db.delete(recommendation)
     db.flush()
     _sync_need_snapshot(db, batch, need_key)
+    _mark_f8_changed(batch)
     db.commit()
     db.refresh(batch)
     return _serialize_f8_recommendations(db, batch)
@@ -1176,6 +1318,13 @@ def _require_editable_batch(batch: ExcelBatchV2) -> None:
     _require_completed_batch(batch)
     if batch.distributed_at is not None:
         raise RuntimeError("El F8 distribuido ya no puede editarse")
+
+
+def _mark_f8_changed(batch: ExcelBatchV2) -> None:
+    batch.f8_revision = max(batch.f8_revision or 0, 0) + 1
+    batch.accepted_revision = None
+    batch.accepted_at = None
+    batch.accepted_by_id = None
 
 
 def _batch_recommendation(
@@ -1292,6 +1441,10 @@ def _maximum_editable_quantity(
         stock.physical_stock
         - stock.reserved_stock
         - stock.outbound_stock
+        - _active_commitments(db)[0].get(
+            (origin.id, recommendation.sku, recommendation.size),
+            0,
+        )
         - reserve,
         0,
     )
@@ -1353,22 +1506,7 @@ def _manual_available_quantity(
         )
         .all()
     )
-    active_transfers = (
-        db.query(TransferV2)
-        .filter(
-            TransferV2.origin_branch_id == origin.id,
-            TransferV2.sku == sku,
-            TransferV2.size == size,
-            TransferV2.status.notin_({"COMPLETED", "REJECTED"}),
-        )
-        .all()
-    )
-    committed = sum(
-        row.dispatched_quantity
-        or row.approved_quantity
-        or row.requested_quantity
-        for row in active_transfers
-    )
+    committed = _active_commitments(db)[0].get((origin.id, sku, size), 0)
     return max(
         stock.physical_stock
         - stock.reserved_stock
@@ -1397,10 +1535,28 @@ def _manual_branch_reserve(
         )
         .first()
     )
-    if sale is None or sale.units_sold <= 1:
-        return 1
-    days = max(sale.days_with_stock or 7, 1)
-    return 1 if sale.units_sold / days < 0.35 else 2
+    rules = get_allocation_rules(db)
+    if sale is None or sale.units_sold <= 0:
+        return rules.low_demand_branch_reserve
+    observed_days = max(
+        sale.days_with_stock
+        or _operating_days(batch.period_from, batch.period_to, origin.working_days),
+        1,
+    )
+    daily_rate = sale.units_sold / observed_days
+    reserve_horizon = _working_days_through_freight_cycles(
+        start=date.today(),
+        working_days=origin.working_days,
+        shipment_weekdays=_shipment_weekdays(get_rule_map(db)),
+        cycles=1,
+    )
+    expected = daily_rate * reserve_horizon
+    if (
+        daily_rate < rules.low_demand_daily_threshold
+        and expected <= rules.reserve_low_expected_units_threshold
+    ):
+        return rules.low_demand_branch_reserve
+    return rules.medium_high_demand_branch_reserve
 
 
 def _sync_edited_need(
@@ -1707,15 +1863,16 @@ def build_result_workbook(db: Session, batch: ExcelBatchV2) -> bytes:
         ]
     )
     today = date.today()
+    shipment_weekdays = _shipment_weekdays(get_rule_map(db))
     for item in recommendations:
         origin = branches.get(item.origin_branch)
         if origin and origin.is_depot:
             pickup = None
-            delivery = _next_freight_day(today)
+            delivery = _next_freight_day(today, shipment_weekdays)
             route = "DEPÓSITO → DESTINO"
         else:
-            pickup = _next_freight_day(today)
-            delivery = _next_freight_day(pickup)
+            pickup = _next_freight_day(today, shipment_weekdays)
+            delivery = _next_freight_day(pickup, shipment_weekdays)
             route = "ORIGEN → DEPÓSITO → DESTINO"
         logistics.append(
             [
@@ -1780,7 +1937,7 @@ def _read_sales_rows(
     enforce_period: bool,
     period_from: date,
     period_to: date,
-) -> tuple[list[dict], str]:
+) -> tuple[list[dict], str, list[dict]]:
     headers, rows, file_hash = _read_workbook(filename, content)
     fields = _map_headers(headers)
     missing = [
@@ -1818,6 +1975,11 @@ def _read_sales_rows(
         )
 
     errors: list[dict] = []
+    returned_units = 0
+    return_rows = 0
+    zero_quantity_rows = 0
+    zero_quantity_nonzero_amount_rows = 0
+    amount_sign_mismatch_rows = 0
     aggregated: dict[tuple[int, str, str], dict] = {}
     for row_number, values in rows:
         if _row_is_empty(values):
@@ -1852,7 +2014,7 @@ def _read_sales_rows(
                         "El período del archivo no coincide con el solicitado "
                         f"({period_from:%d/%m/%Y} al {period_to:%d/%m/%Y})"
                     )
-            sku = _required_text(_value(values, fields["sku"]), "SKU")
+            sku, source_item_id = _sku_and_item_id(values, fields)
             brand = _optional_text(_value(values, fields.get("brand")))
             category = _optional_text(_value(values, fields.get("category")))
             gender = _optional_text(_value(values, fields.get("gender")))
@@ -1870,18 +2032,35 @@ def _read_sales_rows(
                 size=size,
             )
             if fields.get("units_sold") is not None:
-                units = _non_negative_int(
+                units = _integer(
                     _value(values, fields["units_sold"]),
                     "CANT_VENDIDA",
                 )
             else:
                 units = sum(
-                    _non_negative_int(
+                    _integer(
                         _value(values, index) or 0,
                         headers[index],
                     )
                     for index in daily_columns
                 )
+            if units < 0:
+                return_rows += 1
+                returned_units += abs(units)
+            raw_amount = _value(values, fields.get("sales_amount"))
+            amount = (
+                _number(raw_amount, "IMPORTE")
+                if raw_amount not in (None, "")
+                else None
+            )
+            if units == 0:
+                zero_quantity_rows += 1
+                if amount not in (None, 0):
+                    zero_quantity_nonzero_amount_rows += 1
+            elif amount not in (None, 0) and (
+                (units < 0) != (amount < 0)
+            ):
+                amount_sign_mismatch_rows += 1
             days_with_stock = _optional_positive_int(
                 _value(values, fields.get("days_with_stock")),
                 "DIAS_CON_STOCK",
@@ -1890,10 +2069,14 @@ def _read_sales_rows(
             if key not in aggregated:
                 aggregated[key] = {
                     "branch": branch,
+                    "source_item_id": source_item_id,
                     "sku": sku,
                     "size": size,
                     "size_system": size_system,
                     "units_sold": 0,
+                    "gross_units_sold": 0,
+                    "returned_units": 0,
+                    "net_sales_amount": None,
                     "days_with_stock": days_with_stock,
                     "brand": brand,
                     "category": category,
@@ -1907,6 +2090,19 @@ def _read_sales_rows(
                     "group_2": _optional_text(
                         _value(values, fields.get("group_2"))
                     ),
+                    "group_3": _optional_text(
+                        _value(values, fields.get("group_3"))
+                    ),
+                    "price_list": _optional_text(
+                        _value(values, fields.get("price_list"))
+                    ),
+                    "retail_price": _optional_number(
+                        _value(values, fields.get("retail_price")),
+                        "PVP",
+                    ),
+                    "days_since_last_sale": _days_since_last_sale(
+                        _value(values, fields.get("days_since_last_sale"))
+                    ),
                     "description": _optional_text(
                         _value(values, fields.get("description"))
                     ),
@@ -1917,6 +2113,11 @@ def _read_sales_rows(
                     "Una misma variante tiene sistemas de talle distintos"
                 )
             aggregated[key]["units_sold"] += units
+            aggregated[key]["gross_units_sold"] += max(units, 0)
+            aggregated[key]["returned_units"] += max(-units, 0)
+            if amount is not None:
+                current_amount = aggregated[key]["net_sales_amount"] or 0
+                aggregated[key]["net_sales_amount"] = current_amount + amount
             if days_with_stock:
                 current = aggregated[key]["days_with_stock"] or 0
                 aggregated[key]["days_with_stock"] = max(
@@ -1935,7 +2136,56 @@ def _read_sales_rows(
         )
     if not aggregated:
         raise WorkbookInputError("El archivo de ventas no contiene datos")
-    return list(aggregated.values()), file_hash
+    negative_variants = 0
+    for row in aggregated.values():
+        if row["units_sold"] < 0:
+            negative_variants += 1
+            row["units_sold"] = 0
+    warnings: list[dict] = []
+    if return_rows:
+        warnings.append(
+            {
+                "severity": "WARNING",
+                "code": "RETURNS_NETTED",
+                "message": (
+                    f"Se descontaron {returned_units} unidades devueltas "
+                    f"en {return_rows} filas. Las variantes con saldo "
+                    "negativo se tomaron como demanda cero."
+                ),
+                "return_rows": return_rows,
+                "returned_units": returned_units,
+                "negative_variants_clamped": negative_variants,
+            }
+        )
+    if zero_quantity_rows:
+        warnings.append(
+            {
+                "severity": "WARNING",
+                "code": "ZERO_QUANTITY_ROWS",
+                "message": (
+                    f"Se encontraron {zero_quantity_rows} filas con cantidad "
+                    "cero; no generan demanda. "
+                    f"{zero_quantity_nonzero_amount_rows} tienen un importe "
+                    "distinto de cero y se consideran ajustes comerciales."
+                ),
+                "zero_quantity_rows": zero_quantity_rows,
+                "nonzero_amount_rows": zero_quantity_nonzero_amount_rows,
+            }
+        )
+    if amount_sign_mismatch_rows:
+        warnings.append(
+            {
+                "severity": "WARNING",
+                "code": "AMOUNT_SIGN_MISMATCH",
+                "message": (
+                    f"Hay {amount_sign_mismatch_rows} filas donde cantidad e "
+                    "importe tienen signos opuestos. Revisalas antes de "
+                    "distribuir el F8."
+                ),
+                "rows": amount_sign_mismatch_rows,
+            }
+        )
+    return list(aggregated.values()), file_hash, warnings
 
 
 def _read_stock_rows(
@@ -1946,6 +2196,16 @@ def _read_stock_rows(
 ) -> tuple[list[dict], str, datetime | None]:
     headers, rows, file_hash = _read_workbook(filename, content)
     fields = _map_headers(headers)
+    if fields.get("branch") is None:
+        wide_columns = _wide_branch_columns(db, headers, fields)
+        if wide_columns and fields.get("sku") is not None and fields.get("size") is not None:
+            return _read_wide_stock_rows(
+                headers=headers,
+                rows=rows,
+                fields=fields,
+                file_hash=file_hash,
+                branch_columns=wide_columns,
+            )
     missing = [
         name
         for name in ("branch", "sku", "size", "physical_stock")
@@ -1974,7 +2234,7 @@ def _read_stock_rows(
                 db,
                 _value(values, fields["branch"]),
             )
-            sku = _required_text(_value(values, fields["sku"]), "SKU")
+            sku, source_item_id = _sku_and_item_id(values, fields)
             brand = _optional_text(_value(values, fields.get("brand")))
             category = _optional_text(_value(values, fields.get("category")))
             gender = _optional_text(_value(values, fields.get("gender")))
@@ -2007,6 +2267,7 @@ def _read_stock_rows(
             if key not in aggregated:
                 aggregated[key] = {
                     "branch": branch,
+                    "source_item_id": source_item_id,
                     "sku": sku,
                     "size": size,
                     "size_system": size_system,
@@ -2025,6 +2286,19 @@ def _read_stock_rows(
                     ),
                     "group_2": _optional_text(
                         _value(values, fields.get("group_2"))
+                    ),
+                    "group_3": _optional_text(
+                        _value(values, fields.get("group_3"))
+                    ),
+                    "price_list": _optional_text(
+                        _value(values, fields.get("price_list"))
+                    ),
+                    "retail_price": _optional_number(
+                        _value(values, fields.get("retail_price")),
+                        "PVP",
+                    ),
+                    "days_since_last_sale": _days_since_last_sale(
+                        _value(values, fields.get("days_since_last_sale"))
                     ),
                     "description": _optional_text(
                         _value(values, fields.get("description"))
@@ -2060,6 +2334,189 @@ def _read_stock_rows(
     return list(aggregated.values()), file_hash, snapshot_at
 
 
+def _wide_branch_columns(
+    db: Session,
+    headers: list[str],
+    fields: dict[str, int | None],
+) -> list[tuple[int, BranchV2]]:
+    mapped = {index for index in fields.values() if index is not None}
+    result = []
+    for index, header in enumerate(headers):
+        if index in mapped or not header:
+            continue
+        try:
+            result.append((index, _resolve_branch(db, header)))
+        except ValueError:
+            continue
+    return result
+
+
+def _read_wide_stock_rows(
+    *,
+    headers: list[str],
+    rows: list[tuple[int, tuple]],
+    fields: dict[str, int | None],
+    file_hash: str,
+    branch_columns: list[tuple[int, BranchV2]],
+) -> tuple[list[dict], str, datetime | None]:
+    result: list[dict] = []
+    errors: list[dict] = []
+    snapshot_at: datetime | None = None
+    for row_number, values in rows:
+        if _row_is_empty(values):
+            continue
+        try:
+            sku, source_item_id = _sku_and_item_id(values, fields)
+            brand = _optional_text(_value(values, fields.get("brand")))
+            category = _optional_text(_value(values, fields.get("category")))
+            gender = _optional_text(_value(values, fields.get("gender")))
+            size = normalize_size(
+                _value(values, fields["size"]),
+                category=category,
+                gender=gender,
+            )
+            if not size:
+                raise ValueError("Talle vacÃ­o")
+            size_system = normalize_size_system(
+                _value(values, fields.get("size_system")),
+                brand=brand,
+                category=category,
+                size=size,
+            )
+            common = {
+                "source_item_id": source_item_id,
+                "sku": sku,
+                "size": size,
+                "size_system": size_system,
+                "reserved_stock": 0,
+                "inbound_stock": 0,
+                "outbound_stock": 0,
+                "brand": brand,
+                "category": category,
+                "discipline": _optional_text(_value(values, fields.get("discipline"))),
+                "gender": gender,
+                "group_1": _optional_text(_value(values, fields.get("group_1"))),
+                "group_2": _optional_text(_value(values, fields.get("group_2"))),
+                "group_3": _optional_text(_value(values, fields.get("group_3"))),
+                "price_list": _optional_text(_value(values, fields.get("price_list"))),
+                "retail_price": _optional_number(_value(values, fields.get("retail_price")), "PVP"),
+                "days_since_last_sale": _days_since_last_sale(_value(values, fields.get("days_since_last_sale"))),
+                "description": _optional_text(_value(values, fields.get("description"))),
+                "source_row": row_number,
+            }
+            for index, branch in branch_columns:
+                raw_stock = _value(values, index)
+                if raw_stock in (None, ""):
+                    continue
+                physical_stock = _non_negative_int(raw_stock, headers[index])
+                if physical_stock == 0:
+                    continue
+                result.append({"branch": branch, "physical_stock": physical_stock, **common})
+            parsed_snapshot = _as_datetime(_value(values, fields.get("snapshot_at")))
+            if parsed_snapshot is not None:
+                if snapshot_at is not None and parsed_snapshot != snapshot_at:
+                    raise ValueError("FECHA_CORTE debe ser igual en todas las filas")
+                snapshot_at = parsed_snapshot
+        except (AttributeError, TypeError, ValueError) as error:
+            if len(errors) < 50:
+                errors.append({"row": row_number, "message": str(error)})
+    if errors:
+        raise WorkbookInputError("El stock matricial contiene filas invÃ¡lidas", errors)
+    if not result:
+        raise WorkbookInputError("El archivo de stock no contiene posiciones positivas")
+    return result, file_hash, snapshot_at
+
+
+def _read_catalog_rows(
+    *,
+    filename: str,
+    content: bytes,
+) -> tuple[list[dict], str, datetime | None]:
+    headers, rows, file_hash = _read_workbook(filename, content)
+    fields = _map_headers(headers)
+    missing = [
+        field
+        for field in ("sku", "physical_stock")
+        if fields.get(field) is None
+    ]
+    if missing:
+        raise WorkbookInputError(
+            "Faltan columnas obligatorias en el maestro de productos",
+            [{"field": field, "message": f"Columna faltante: {field}"}
+             for field in missing],
+        )
+    errors: list[dict] = []
+    aggregated: dict[str, dict] = {}
+    for row_number, values in rows:
+        if _row_is_empty(values):
+            continue
+        try:
+            sku, source_item_id = _sku_and_item_id(values, fields)
+            stock = _non_negative_int(
+                _value(values, fields["physical_stock"]) or 0,
+                "STOCK",
+            )
+            metadata = {
+                "source_item_id": source_item_id,
+                "sku": sku,
+                "category": _optional_text(
+                    _value(values, fields.get("category"))
+                ),
+                "gender": _optional_text(
+                    _value(values, fields.get("gender"))
+                ),
+                "discipline": _optional_text(
+                    _value(values, fields.get("discipline"))
+                ),
+                "group_1": _optional_text(
+                    _value(values, fields.get("group_1"))
+                ),
+                "group_2": _optional_text(
+                    _value(values, fields.get("group_2"))
+                ),
+                "group_3": _optional_text(
+                    _value(values, fields.get("group_3"))
+                ),
+                "price_list": _optional_text(
+                    _value(values, fields.get("price_list"))
+                ),
+                "retail_price": _optional_number(
+                    _value(values, fields.get("retail_price")),
+                    "PVP",
+                ),
+                "days_since_last_sale": _days_since_last_sale(
+                    _value(values, fields.get("days_since_last_sale"))
+                ),
+                "brand": _optional_text(
+                    _value(values, fields.get("brand"))
+                ),
+                "description": _optional_text(
+                    _value(values, fields.get("description"))
+                ),
+                "total_stock": stock,
+                "source_row": row_number,
+            }
+            previous = aggregated.get(sku)
+            if previous is None:
+                aggregated[sku] = metadata
+            else:
+                previous["total_stock"] += stock
+                for key, value in metadata.items():
+                    if key not in {"total_stock", "source_row", "sku"}:
+                        previous[key] = previous[key] or value
+        except (AttributeError, TypeError, ValueError) as error:
+            if len(errors) < 50:
+                errors.append({"row": row_number, "message": str(error)})
+    if errors:
+        raise WorkbookInputError(
+            "El maestro de productos contiene filas invÃ¡lidas",
+            errors,
+        )
+    if not aggregated:
+        raise WorkbookInputError("El maestro no contiene productos")
+    return list(aggregated.values()), file_hash, _snapshot_from_filename(filename)
+
+
 def _calculate_analysis(db: Session, batch: ExcelBatchV2):
     sales = (
         db.query(ExcelSaleRowV2)
@@ -2071,6 +2528,12 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
         .filter(ExcelStockRowV2.batch_id == batch.id)
         .all()
     )
+    catalog_by_sku = {
+        row.sku: row
+        for row in db.query(ExcelCatalogRowV2)
+        .filter(ExcelCatalogRowV2.batch_id == batch.id)
+        .all()
+    }
     if not sales or not stock:
         raise RuntimeError("Faltan ventas o stock para analizar")
 
@@ -2078,6 +2541,42 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
         branch.id: branch
         for branch in db.query(BranchV2).all()
     }
+    historical_rates = _historical_demand_rates(db, batch, branches)
+    current_sale_keys = {
+        (row.branch_id, row.sku, row.size)
+        for row in sales
+    }
+    active_product_keys = {
+        (row.branch_id, row.sku)
+        for row in sales
+        if row.units_sold > 0
+    }
+    demand_rows = list(sales)
+    for stock_row in stock:
+        key = (stock_row.branch_id, stock_row.sku, stock_row.size)
+        if (
+            key not in current_sale_keys
+            and (stock_row.branch_id, stock_row.sku) in active_product_keys
+            and historical_rates.get(key, 0) > 0
+        ):
+            demand_rows.append(
+                SimpleNamespace(
+                    branch_id=stock_row.branch_id,
+                    sku=stock_row.sku,
+                    size=stock_row.size,
+                    size_system=stock_row.size_system,
+                    units_sold=0,
+                    days_with_stock=None,
+                    brand=stock_row.brand,
+                    category=stock_row.category,
+                    discipline=stock_row.discipline,
+                    gender=stock_row.gender,
+                    group_1=stock_row.group_1,
+                    group_2=stock_row.group_2,
+                    description=stock_row.description,
+                    synthetic_history=True,
+                )
+            )
     stock_by_key = {
         (row.branch_id, row.sku, row.size): row
         for row in stock
@@ -2088,13 +2587,16 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
     ] = defaultdict(list)
     for row in stock:
         stock_by_branch_sku[(row.branch_id, row.sku)].append(row)
+    rule_map = get_rule_map(db)
+    shipment_weekdays = _shipment_weekdays(rule_map)
+    coverage_cycles = max(int(rule_map.get("coverage_freight_cycles", 3)), 1)
+    outgoing_commitments, incoming_commitments = _active_commitments(db)
     rates: dict[tuple[int, str, str], float] = {}
-    target_days = int(get_rule_map(db).get("target_coverage_days", 7))
     needs: list[DemandNeed] = []
     need_meta: dict[tuple[str, str, str], dict] = {}
     blocked_needs: list[dict] = []
     blocked_details: list[dict] = []
-    for row in sales:
+    for row in demand_rows:
         branch = branches[row.branch_id]
         if not branch.is_selling:
             continue
@@ -2104,11 +2606,34 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
             branch.working_days,
         )
         observed_days = max(observed_days, 1)
-        rate = (row.units_sold / observed_days) * branch.demand_weight
+        current_rate = (row.units_sold / observed_days) * branch.demand_weight
+        historical_rate = historical_rates.get(
+            (row.branch_id, row.sku, row.size),
+            0,
+        ) * branch.demand_weight
+        if getattr(row, "synthetic_history", False):
+            rate = historical_rate
+            demand_source = "HISTORICAL_SIZE_CURVE"
+        elif historical_rate > 0:
+            rate = current_rate * 0.65 + historical_rate * 0.35
+            demand_source = "CURRENT_AND_HISTORY"
+        else:
+            rate = current_rate
+            demand_source = "CURRENT"
         rates[(row.branch_id, row.sku, row.size)] = rate
         stock_row = stock_by_key.get((row.branch_id, row.sku, row.size))
-        current = _operational_destination_stock(stock_row)
-        target = max(math.ceil(rate * target_days), 1) if row.units_sold else 0
+        variant_key = (row.branch_id, row.sku, row.size)
+        current = (
+            _operational_destination_stock(stock_row)
+            + incoming_commitments.get(variant_key, 0)
+        )
+        target_days = _working_days_through_freight_cycles(
+            start=date.today(),
+            working_days=branch.working_days,
+            shipment_weekdays=shipment_weekdays,
+            cycles=coverage_cycles,
+        )
+        target = max(math.ceil(rate * target_days), 1) if rate > 0 else 0
         needed = max(target - current, 0)
         if needed <= 0:
             continue
@@ -2119,16 +2644,23 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
                 (row.branch_id, row.sku),
                 [],
             ),
+            catalog_row=catalog_by_sku.get(row.sku),
         )
+        catalog_row = catalog_by_sku.get(row.sku)
         base_meta = {
             "current_stock": current,
             "target_stock": target,
             "daily_demand_rate": round(rate, 6),
             "demand_weight": branch.demand_weight,
-            "brand": row.brand,
-            "category": row.category,
-            "discipline": row.discipline,
-            "gender": row.gender,
+            "coverage_working_days": target_days,
+            "incoming_committed": incoming_commitments.get(variant_key, 0),
+            "demand_source": demand_source,
+            "current_daily_rate": round(current_rate, 6),
+            "historical_daily_rate": round(historical_rate, 6),
+            "brand": row.brand or getattr(catalog_row, "brand", None),
+            "category": row.category or getattr(catalog_row, "category", None),
+            "discipline": row.discipline or getattr(catalog_row, "discipline", None),
+            "gender": row.gender or getattr(catalog_row, "gender", None),
             "size_system": row.size_system,
             "group_1": group_1,
             "group_2": group_2,
@@ -2179,12 +2711,24 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
             size=row.size,
             physical_stock=row.physical_stock,
             reserved_stock=row.reserved_stock,
-            outbound_stock=row.outbound_stock,
+            outbound_stock=(
+                row.outbound_stock
+                + outgoing_commitments.get(
+                    (row.branch_id, row.sku, row.size),
+                    0,
+                )
+            ),
             daily_demand_rate=rates.get(
                 (row.branch_id, row.sku, row.size),
                 0,
             ),
             is_depot=branches[row.branch_id].is_depot,
+            reserve_horizon_days=_working_days_through_freight_cycles(
+                start=date.today(),
+                working_days=branches[row.branch_id].working_days,
+                shipment_weekdays=shipment_weekdays,
+                cycles=1,
+            ),
         )
         for row in stock
         if row.physical_stock > 0
@@ -2265,16 +2809,21 @@ def _classify_product_segment(
     branch: BranchV2,
     sale_row: ExcelSaleRowV2,
     stock_rows: list[ExcelStockRowV2],
+    catalog_row: ExcelCatalogRowV2 | None = None,
 ) -> tuple[str, str | None, str | None]:
     group_1 = sale_row.group_1 or next(
         (row.group_1 for row in stock_rows if row.group_1),
         None,
-    )
+    ) or getattr(catalog_row, "group_1", None)
     group_2 = sale_row.group_2 or next(
         (row.group_2 for row in stock_rows if row.group_2),
         None,
+    ) or getattr(catalog_row, "group_2", None)
+    explicit = _explicit_product_segment(
+        group_1,
+        group_2,
+        sale_row.description or getattr(catalog_row, "description", None),
     )
-    explicit = _explicit_product_segment(group_1, group_2)
     if explicit:
         return explicit, group_1, group_2
     if branch.is_outlet:
@@ -2291,6 +2840,7 @@ def _classify_product_segment(
 def _explicit_product_segment(
     group_1: str | None,
     group_2: str | None,
+    description: str | None = None,
 ) -> str | None:
     values = [
         value.strip()
@@ -2304,6 +2854,11 @@ def _explicit_product_segment(
     for value in values:
         if "LINEA" in _normalize_header(value):
             return "LINE"
+    if (
+        description
+        and description.strip().startswith("%%%")
+    ):
+        return "OUTLET"
     return None
 
 
@@ -2334,12 +2889,14 @@ def _read_workbook(filename: str, content: bytes):
                 for header in normalized
                 if header in known_headers
             }
-            if (
-                len(recognized) >= 3
-                and recognized.intersection(HEADER_ALIASES["branch"])
-                and recognized.intersection(HEADER_ALIASES["sku"])
-                and recognized.intersection(HEADER_ALIASES["size"])
-            ):
+            has_sku = bool(
+                recognized.intersection(HEADER_ALIASES["sku"])
+            )
+            has_data_axis = any(
+                recognized.intersection(HEADER_ALIASES[field])
+                for field in ("size", "units_sold", "physical_stock")
+            )
+            if len(recognized) >= 2 and has_sku and has_data_axis:
                 header_row_number = row_number
                 raw_headers = values
                 break
@@ -2563,6 +3120,9 @@ def _refresh_batch_status(db: Session, batch: ExcelBatchV2) -> None:
 def _invalidate_analysis(batch: ExcelBatchV2) -> None:
     batch.run_id = None
     batch.completed_at = None
+    batch.accepted_revision = None
+    batch.accepted_at = None
+    batch.accepted_by_id = None
     batch.distributed_at = None
     batch.distributed_by_id = None
     batch.analysis_snapshot = {}
@@ -2605,6 +3165,61 @@ def _recent_transfers(
             )
         )
     return result
+
+
+def _historical_demand_rates(
+    db: Session,
+    batch: ExcelBatchV2,
+    branches: dict[int, BranchV2],
+) -> dict[tuple[int, str, str], float]:
+    rule_map = get_rule_map(db)
+    period_limit = max(int(rule_map.get("history_periods", 8)), 1)
+    half_life = max(float(rule_map.get("history_half_life_periods", 2)), 0.25)
+    prior_batches = (
+        db.query(ExcelBatchV2)
+        .filter(
+            ExcelBatchV2.id != batch.id,
+            ExcelBatchV2.completed_at.is_not(None),
+            ExcelBatchV2.period_to < batch.period_from,
+        )
+        .order_by(ExcelBatchV2.period_to.desc())
+        .limit(period_limit)
+        .all()
+    )
+    if not prior_batches:
+        return {}
+    batch_by_id = {item.id: item for item in prior_batches}
+    rows = (
+        db.query(ExcelSaleRowV2)
+        .filter(ExcelSaleRowV2.batch_id.in_(batch_by_id))
+        .all()
+    )
+    rank_by_batch = {
+        item.id: rank
+        for rank, item in enumerate(prior_batches)
+    }
+    weighted: dict[tuple[int, str, str], float] = defaultdict(float)
+    weights: dict[tuple[int, str, str], float] = defaultdict(float)
+    for row in rows:
+        branch = branches.get(row.branch_id)
+        historic_batch = batch_by_id.get(row.batch_id)
+        if branch is None or historic_batch is None:
+            continue
+        observed = row.days_with_stock or _operating_days(
+            historic_batch.period_from,
+            historic_batch.period_to,
+            branch.working_days,
+        )
+        rate = max(row.units_sold, 0) / max(observed, 1)
+        weight = 0.5 ** (rank_by_batch[row.batch_id] / half_life)
+        key = (row.branch_id, row.sku, row.size)
+        weighted[key] += rate * weight
+        weights[key] += weight
+    return {
+        key: weighted[key] / weights[key]
+        for key in weighted
+        if weights[key] > 0
+    }
 
 
 def _batch_input_hash(db: Session, batch: ExcelBatchV2) -> str:
@@ -2725,7 +3340,9 @@ def _operating_days(
     end: date,
     working_days: list[int] | None,
 ) -> int:
-    allowed = set(working_days or [0, 1, 2, 3, 4, 5])
+    # Los calendarios viven en la sucursal. El fallback de 7 dÃ­as evita
+    # imponer silenciosamente el antiguo supuesto de lunes a sÃ¡bado.
+    allowed = set(working_days or range(7))
     current = start
     count = 0
     while current <= end:
@@ -2735,11 +3352,69 @@ def _operating_days(
     return count
 
 
-def _next_freight_day(after: date) -> date:
+def _shipment_weekdays(rule_map: dict) -> set[int]:
+    raw = rule_map.get("shipment_weekdays", [0, 2, 4])
+    try:
+        weekdays = {int(day) for day in raw}
+    except (TypeError, ValueError):
+        weekdays = set()
+    if not weekdays or any(day < 0 or day > 6 for day in weekdays):
+        raise ValueError("shipment_weekdays debe contener dÃ­as entre 0 y 6")
+    return weekdays
+
+
+def _working_days_through_freight_cycles(
+    *,
+    start: date,
+    working_days: list[int] | None,
+    shipment_weekdays: set[int],
+    cycles: int,
+) -> int:
+    end = start
+    for _ in range(max(cycles, 1)):
+        end = _next_freight_day(end, shipment_weekdays)
+    return max(_operating_days(start, end, working_days), 1)
+
+
+def _next_freight_day(
+    after: date,
+    shipment_weekdays: set[int] | None = None,
+) -> date:
+    allowed = shipment_weekdays or {0, 2, 4}
     current = after + timedelta(days=1)
-    while current.weekday() not in {0, 2, 4}:
+    while current.weekday() not in allowed:
         current += timedelta(days=1)
     return current
+
+
+def _active_commitments(
+    db: Session,
+) -> tuple[dict[tuple[int, str, str], int], dict[tuple[int, str, str], int]]:
+    active_statuses = {
+        "RECOMMENDED",
+        "REQUESTED",
+        "APPROVED",
+        "PREPARING",
+        "DISPATCHED",
+        "PARTIALLY_RECEIVED",
+    }
+    rows = db.query(TransferV2).filter(TransferV2.status.in_(active_statuses)).all()
+    outgoing: dict[tuple[int, str, str], int] = defaultdict(int)
+    incoming: dict[tuple[int, str, str], int] = defaultdict(int)
+    for row in rows:
+        committed = (
+            row.dispatched_quantity
+            if row.status in {"DISPATCHED", "PARTIALLY_RECEIVED"}
+            else row.approved_quantity
+            if row.status in {"APPROVED", "PREPARING"}
+            else row.requested_quantity
+        )
+        remaining = max((committed or row.requested_quantity) - (row.received_quantity or 0), 0)
+        if remaining <= 0:
+            continue
+        outgoing[(row.origin_branch_id, row.sku, row.size)] += remaining
+        incoming[(row.destination_branch_id, row.sku, row.size)] += remaining
+    return dict(outgoing), dict(incoming)
 
 
 def _style_sheet(sheet) -> None:
@@ -2788,6 +3463,19 @@ def _value(values: tuple, index: int | None):
     return values[index]
 
 
+def _sku_and_item_id(
+    values: tuple,
+    fields: dict[str, int | None],
+) -> tuple[str, str | None]:
+    source_item_id = _optional_text(_value(values, fields.get("item_id")))
+    sku = _optional_text(_value(values, fields.get("sku")))
+    if sku:
+        return sku, source_item_id
+    if source_item_id:
+        return f"TS:{source_item_id}", source_item_id
+    raise ValueError("SKU e ID de artÃ­culo vacÃ­os")
+
+
 def _row_is_empty(values: tuple) -> bool:
     return all(value in (None, "") for value in values)
 
@@ -2809,13 +3497,41 @@ def _optional_text(value: object) -> str | None:
 
 
 def _non_negative_int(value: object, field: str) -> int:
+    number = _integer(value, field)
+    if number < 0:
+        raise ValueError(f"{field} debe ser un entero no negativo")
+    return number
+
+
+def _integer(value: object, field: str) -> int:
+    number = _number(value, field)
+    if not number.is_integer():
+        raise ValueError(f"{field} debe ser un entero")
+    return int(number)
+
+
+def _number(value: object, field: str) -> float:
     try:
         number = float(str(value).replace(",", "."))
     except (TypeError, ValueError) as error:
         raise ValueError(f"{field} debe ser numérico") from error
-    if not number.is_integer() or number < 0:
-        raise ValueError(f"{field} debe ser un entero no negativo")
-    return int(number)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} debe ser un número finito")
+    return number
+
+
+def _optional_number(value: object, field: str) -> float | None:
+    if value in (None, ""):
+        return None
+    return _number(value, field)
+
+
+def _days_since_last_sale(value: object) -> int | None:
+    if value in (None, ""):
+        return None
+    number = _non_negative_int(value, "DDUV")
+    # TS usa este valor como centinela para "sin venta registrada".
+    return None if number >= 999_999 else number
 
 
 def _optional_positive_int(value: object, field: str) -> int | None:
@@ -2864,3 +3580,27 @@ def _as_datetime(value: object) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _snapshot_from_filename(filename: str) -> datetime | None:
+    normalized = _normalize_header(Path(filename).stem)
+    months = {
+        "ENERO": 1, "FEBRERO": 2, "MARZO": 3, "ABRIL": 4,
+        "MAYO": 5, "JUNIO": 6, "JULIO": 7, "AGOSTO": 8,
+        "SEPTIEMBRE": 9, "OCTUBRE": 10, "NOVIEMBRE": 11,
+        "DICIEMBRE": 12,
+    }
+    for month_name, month in months.items():
+        match = re.search(
+            rf"(?:AL[\s_]+)?(\d{{1,2}})[\s_]+(?:DE[\s_]+)?{month_name}"
+            rf"(?:[\s_]+(?:DE[\s_]+)?(\d{{4}}))?",
+            normalized,
+        )
+        if match:
+            year = int(match.group(2) or date.today().year)
+            try:
+                parsed = datetime(year, month, int(match.group(1)))
+            except ValueError:
+                return None
+            return parsed.replace(tzinfo=timezone.utc)
+    return None

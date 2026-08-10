@@ -9,6 +9,7 @@ from app.core.authorization import UserRole
 from app.db.models.v2_model import (
     BranchV2,
     ExcelBatchV2,
+    ExcelCatalogRowV2,
     ExcelSaleRowV2,
     ExcelStockRowV2,
     RecommendationV2,
@@ -160,6 +161,12 @@ def _build_products(
     details: list[dict],
     branches: dict[str, BranchV2],
 ) -> list[dict]:
+    catalog = {
+        row.sku: row
+        for row in db.query(ExcelCatalogRowV2)
+        .filter(ExcelCatalogRowV2.batch_id == batch.id)
+        .all()
+    }
     recommendations = (
         db.query(RecommendationV2)
         .filter(RecommendationV2.run_id == batch.run_id)
@@ -185,9 +192,9 @@ def _build_products(
                 "branch_name": branch.name if branch else branch_code,
                 "sku": sku,
                 "size": size,
-                "description": item.get("description"),
-                "brand": item.get("brand"),
-                "category": item.get("category"),
+                "description": item.get("description") or getattr(catalog.get(sku), "description", None),
+                "brand": item.get("brand") or getattr(catalog.get(sku), "brand", None),
+                "category": item.get("category") or getattr(catalog.get(sku), "category", None),
                 "current_stock": _number(item, "current_stock"),
                 "target_stock": _number(item, "target_stock"),
                 "needed_quantity": _number(item, "needed_quantity"),
@@ -440,6 +447,12 @@ def _build_alerts(
         .filter(ExcelStockRowV2.batch_id == batch.id)
         .all()
     )
+    catalog_rows = (
+        db.query(ExcelCatalogRowV2)
+        .filter(ExcelCatalogRowV2.batch_id == batch.id)
+        .all()
+    )
+    catalog = {row.sku: row for row in catalog_rows}
     branch_codes = {
         item.id: item.code
         for item in db.query(BranchV2).all()
@@ -455,6 +468,13 @@ def _build_alerts(
             value = getattr(row, field, None)
             if value and not current.get(field):
                 current[field] = value
+    for sku, row in catalog.items():
+        for code in branches:
+            current = metadata.setdefault((code, sku, ""), {})
+            for field in ("description", "brand", "category"):
+                value = getattr(row, field, None)
+                if value and not current.get(field):
+                    current[field] = value
 
     stock_by_variant: dict[tuple[str, str], list[ExcelStockRowV2]] = defaultdict(list)
     for row in stocks:
@@ -495,7 +515,7 @@ def _build_alerts(
         meta = metadata.get(
             (branch_code, item.get("sku"), item.get("size")),
             {},
-        )
+        ) or metadata.get((branch_code, item.get("sku"), ""), {})
         alerts.append(
             {
                 "key": key,
@@ -526,6 +546,60 @@ def _build_alerts(
             }
         )
 
+    # AntigÃ¼edad adaptativa: el umbral es el percentil 75 de cada categorÃ­a,
+    # no una cantidad fija de dÃ­as. Solo se activa con una muestra suficiente.
+    age_samples: dict[str, list[int]] = defaultdict(list)
+    for row in catalog_rows:
+        if row.days_since_last_sale is not None:
+            age_samples[row.category or "SIN_CATEGORIA"].append(row.days_since_last_sale)
+    age_thresholds = {
+        category: _percentile(values, 0.75)
+        for category, values in age_samples.items()
+        if len(values) >= 4
+    }
+    stock_by_branch_sku: dict[tuple[str, str], int] = defaultdict(int)
+    for row in stocks:
+        code = branch_codes.get(row.branch_id)
+        if code in branches:
+            stock_by_branch_sku[(code, row.sku)] += max(row.physical_stock, 0)
+    for (branch_code, sku), physical_stock in stock_by_branch_sku.items():
+        catalog_row = catalog.get(sku)
+        if catalog_row is None or catalog_row.days_since_last_sale is None or physical_stock <= 0:
+            continue
+        category = catalog_row.category or "SIN_CATEGORIA"
+        threshold = age_thresholds.get(category)
+        if threshold is None or catalog_row.days_since_last_sale < threshold:
+            continue
+        branch = branches[branch_code]
+        alerts.append(
+            {
+                "key": f"{batch.id}:{branch_code}:{sku}:LOW_ROTATION",
+                "severity": "WARNING",
+                "branch_code": branch_code,
+                "branch_name": branch.name,
+                "sku": sku,
+                "size": "",
+                "description": catalog_row.description,
+                "brand": catalog_row.brand,
+                "category": catalog_row.category,
+                "current_stock": physical_stock,
+                "target_stock": 0,
+                "needed_quantity": 0,
+                "allocated_quantity": 0,
+                "residual_quantity": 0,
+                "fulfillment_status": "LOW_ROTATION",
+                "reason_code": "LOW_ROTATION",
+                "reason": "La antigÃ¼edad sin venta estÃ¡ en el cuartil superior de su categorÃ­a.",
+                "recommendation": "Comparar demanda entre sucursales y priorizar traslado, promociÃ³n u outlet.",
+                "product_segment": None,
+                "evidence": [
+                    f"DÃ­as desde Ãºltima venta: {catalog_row.days_since_last_sale}",
+                    f"Umbral adaptativo de {category}: {threshold}",
+                    f"Stock fÃ­sico: {physical_stock}",
+                ],
+            }
+        )
+
     # Detecta productos marcados explícitamente como outlet que permanecen
     # con stock en una sucursal de línea, aunque no hayan generado necesidad.
     for row in stocks:
@@ -541,7 +615,9 @@ def _build_alerts(
         key = f"{batch.id}:{branch.code}:{row.sku}:{row.size}"
         if key in seen:
             continue
-        meta = metadata.get((branch.code, row.sku, row.size), {})
+        meta = metadata.get((branch.code, row.sku, row.size), {}) or metadata.get(
+            (branch.code, row.sku, ""), {}
+        )
         alerts.append(
             {
                 "key": key,
@@ -576,6 +652,39 @@ def _build_alerts(
                 ],
             }
         )
+    if catalog_rows:
+        missing_master: dict[tuple[str, str], int] = defaultdict(int)
+        for row in sales:
+            code = branch_codes.get(row.branch_id)
+            if code in branches and row.sku not in catalog:
+                missing_master[(code, row.sku)] += max(row.units_sold, 0)
+        for (branch_code, sku), units in missing_master.items():
+            branch = branches[branch_code]
+            alerts.append(
+                {
+                    "key": f"{batch.id}:{branch_code}:{sku}:MISSING_MASTER",
+                    "severity": "WARNING",
+                    "branch_code": branch_code,
+                    "branch_name": branch.name,
+                    "sku": sku,
+                    "size": "",
+                    "description": None,
+                    "brand": None,
+                    "category": None,
+                    "current_stock": 0,
+                    "target_stock": 0,
+                    "needed_quantity": 0,
+                    "allocated_quantity": 0,
+                    "residual_quantity": 0,
+                    "fulfillment_status": "MISSING_MASTER",
+                    "reason_code": "MISSING_MASTER",
+                    "reason": "El producto vendido no tiene coincidencia en el maestro cargado.",
+                    "recommendation": "Verificar CODIGO/ARTICULO en TS antes de decidir.",
+                    "product_segment": None,
+                    "evidence": [f"Unidades netas vendidas: {units}"],
+                }
+            )
+
     order = {"CRITICAL": 0, "WARNING": 1, "INFO": 2}
     alerts.sort(
         key=lambda item: (
@@ -586,6 +695,12 @@ def _build_alerts(
         )
     )
     return alerts
+
+
+def _percentile(values: list[int], ratio: float) -> int:
+    ordered = sorted(values)
+    index = round((len(ordered) - 1) * ratio)
+    return ordered[min(max(index, 0), len(ordered) - 1)]
 
 
 def _explanation(item: dict, *, network_available: int) -> tuple[str, str, str]:

@@ -378,6 +378,7 @@ class ExcelBatchV2(Base):
     enforce_sales_period = Column(Boolean, nullable=False, default=False)
     expected_branch_codes = Column(JSON, nullable=False, default=list)
     stock_snapshot_at = Column(DateTime(timezone=True), nullable=True)
+    catalog_snapshot_at = Column(DateTime(timezone=True), nullable=True)
     analysis_snapshot = Column(JSON, nullable=False, default=dict)
     run_id = Column(
         Integer,
@@ -393,6 +394,14 @@ class ExcelBatchV2(Base):
     )
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    f8_revision = Column(Integer, nullable=False, default=0)
+    accepted_revision = Column(Integer, nullable=True)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+    accepted_by_id = Column(
+        Integer,
+        ForeignKey("v2_users.id"),
+        nullable=True,
+    )
     distributed_at = Column(DateTime(timezone=True), nullable=True)
     distributed_by_id = Column(
         Integer,
@@ -482,10 +491,14 @@ class ExcelSaleRowV2(Base):
         nullable=False,
         index=True,
     )
+    source_item_id = Column(String(80), nullable=True, index=True)
     sku = Column(String(120), nullable=False, index=True)
     size = Column(String(60), nullable=False, index=True)
     size_system = Column(String(40), nullable=True)
     units_sold = Column(Integer, nullable=False)
+    gross_units_sold = Column(Integer, nullable=False, default=0)
+    returned_units = Column(Integer, nullable=False, default=0)
+    net_sales_amount = Column(Float, nullable=True)
     days_with_stock = Column(Integer, nullable=True)
     brand = Column(String(120), nullable=True)
     category = Column(String(120), nullable=True)
@@ -493,6 +506,10 @@ class ExcelSaleRowV2(Base):
     gender = Column(String(80), nullable=True)
     group_1 = Column(String(120), nullable=True)
     group_2 = Column(String(120), nullable=True)
+    group_3 = Column(String(160), nullable=True)
+    price_list = Column(String(120), nullable=True)
+    retail_price = Column(Float, nullable=True)
+    days_since_last_sale = Column(Integer, nullable=True)
     description = Column(Text, nullable=True)
     source_row = Column(Integer, nullable=False)
 
@@ -528,6 +545,7 @@ class ExcelStockRowV2(Base):
         nullable=False,
         index=True,
     )
+    source_item_id = Column(String(80), nullable=True, index=True)
     sku = Column(String(120), nullable=False, index=True)
     size = Column(String(60), nullable=False, index=True)
     size_system = Column(String(40), nullable=True)
@@ -541,7 +559,51 @@ class ExcelStockRowV2(Base):
     gender = Column(String(80), nullable=True)
     group_1 = Column(String(120), nullable=True)
     group_2 = Column(String(120), nullable=True)
+    group_3 = Column(String(160), nullable=True)
+    price_list = Column(String(120), nullable=True)
+    retail_price = Column(Float, nullable=True)
+    days_since_last_sale = Column(Integer, nullable=True)
     description = Column(Text, nullable=True)
+    source_row = Column(Integer, nullable=False)
+
+
+class ExcelCatalogRowV2(Base):
+    __tablename__ = "v2_excel_catalog_rows"
+    __table_args__ = (
+        UniqueConstraint(
+            "batch_id",
+            "sku",
+            name="uq_v2_excel_catalog_batch_sku",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    batch_id = Column(
+        Integer,
+        ForeignKey("v2_excel_batches.id"),
+        nullable=False,
+        index=True,
+    )
+    upload_id = Column(
+        Integer,
+        ForeignKey("v2_excel_uploads.id"),
+        nullable=False,
+        index=True,
+    )
+    source_item_id = Column(String(80), nullable=True, index=True)
+    sku = Column(String(120), nullable=False, index=True)
+    category = Column(String(120), nullable=True)
+    gender = Column(String(80), nullable=True)
+    discipline = Column(String(120), nullable=True)
+    group_1 = Column(String(120), nullable=True)
+    group_2 = Column(String(120), nullable=True)
+    group_3 = Column(String(160), nullable=True)
+    price_list = Column(String(120), nullable=True)
+    retail_price = Column(Float, nullable=True)
+    days_since_last_sale = Column(Integer, nullable=True)
+    brand = Column(String(120), nullable=True)
+    description = Column(Text, nullable=True)
+    total_stock = Column(Integer, nullable=False, default=0)
     source_row = Column(Integer, nullable=False)
 
 

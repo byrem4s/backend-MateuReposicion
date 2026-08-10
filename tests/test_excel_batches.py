@@ -4,7 +4,19 @@ from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 
-from app.services.excel_batch_service import _excel_datetime
+from app.db.database import SessionLocal
+from app.db.models.v2_model import (
+    BranchV2,
+    ExcelCatalogRowV2,
+    ExcelSaleRowV2,
+    TransferV2,
+    UserV2,
+)
+from app.services.excel_batch_service import (
+    _active_commitments,
+    _excel_datetime,
+    _working_days_through_freight_cycles,
+)
 
 
 def test_excel_datetime_removes_timezone_without_changing_instant():
@@ -45,6 +57,356 @@ def _xlsx(headers, rows):
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()
+
+
+def test_real_gonnet_headers_and_returns_are_imported_as_net_demand(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    sales = _xlsx(
+        [
+            "sucursal",
+            "disciplina",
+            "rubro",
+            "codigo de barras",
+            "id item",
+            "descripcion",
+            "talles",
+            "cantidad",
+            "importe",
+        ],
+        [
+            [
+                "14-Outlet Gonnet",
+                "CASUAL",
+                "02-CALZADO",
+                "SKU-REAL",
+                1001,
+                "Producto de línea",
+                8.5,
+                2,
+                200000,
+            ],
+            [
+                "14-Outlet Gonnet",
+                "CASUAL",
+                "02-CALZADO",
+                "SKU-REAL",
+                1001,
+                "Producto de línea",
+                8.5,
+                -1,
+                -100000,
+            ],
+            [
+                "14-Outlet Gonnet",
+                "CASUAL",
+                "02-CALZADO",
+                "SKU-ONLY-RETURN",
+                1002,
+                "Producto devuelto",
+                9,
+                -1,
+                -90000,
+            ],
+        ],
+    )
+
+    response = client.post(
+        f"/v2/excel-batches/{batch['id']}/sales",
+        headers=headers,
+        files={"file": ("venta gonnet 27.07.xlsx", sales)},
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["row_count"] == 2
+    assert payload["errors"] == [
+        {
+            "severity": "WARNING",
+            "code": "RETURNS_NETTED",
+            "message": (
+                "Se descontaron 2 unidades devueltas en 2 filas. "
+                "Las variantes con saldo negativo se tomaron como demanda cero."
+            ),
+            "return_rows": 2,
+            "returned_units": 2,
+            "negative_variants_clamped": 1,
+        }
+    ]
+    with SessionLocal() as db:
+        rows = {
+            row.sku: row.units_sold
+            for row in db.query(ExcelSaleRowV2)
+            .filter(ExcelSaleRowV2.batch_id == batch["id"])
+            .all()
+        }
+    assert rows == {"SKU-REAL": 1, "SKU-ONLY-RETURN": 0}
+
+
+def test_real_stock_layout_reports_missing_branch_and_size(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    stock = _xlsx(
+        [
+            "RUBRO",
+            "DSPL",
+            "G-1",
+            "MARCA",
+            "CÓDIGO",
+            "ARTÍCULO",
+            "DESCRIPCION",
+            "Stk",
+        ],
+        [
+            [
+                "CALZADO",
+                "RUNNING",
+                "Producto de Línea",
+                "Adidas",
+                "ADI-REAL",
+                1001,
+                "Zapatilla real",
+                25,
+            ]
+        ],
+    )
+
+    response = client.post(
+        f"/v2/excel-batches/{batch['id']}/stock",
+        headers=headers,
+        files={"file": ("Stock al 1 julio.xlsx", stock)},
+    )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["message"] == (
+        "Faltan columnas obligatorias en el archivo de stock"
+    )
+    assert {item["field"] for item in detail["errors"]} == {
+        "branch",
+        "size",
+    }
+
+
+def test_real_stock_layout_is_accepted_as_optional_product_master(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    catalog = _xlsx(
+        ["RUBRO", "DSPL", "G-1", "G-2", "LST", "PVP", "DDUV", "MARCA", "CODIGO", "ARTICULO", "DESCRIPCION", "Stk"],
+        [
+            ["CALZADO", "RUNNING", "LÃNEA", "%%%", "1", 120000, 999999, "Adidas", "ADI-1", 1001, "Zapatilla", 25],
+            ["ACCESORIOS", "TRAINING", "LÃNEA", "", "1", 15000, 30, "2M", None, 187301, "Banda", 1],
+        ],
+    )
+    uploaded = client.post(
+        f"/v2/excel-batches/{batch['id']}/catalog",
+        headers=headers,
+        files={"file": ("Stock al 1 julio 2026.xlsx", catalog)},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    detail = client.get(
+        f"/v2/excel-batches/{batch['id']}", headers=headers
+    ).json()
+    assert detail["has_catalog_snapshot"] is True
+    assert detail["catalog_snapshot_at"].startswith("2026-07-01")
+    with SessionLocal() as db:
+        rows = db.query(ExcelCatalogRowV2).filter_by(batch_id=batch["id"]).all()
+        row = next(item for item in rows if item.sku == "ADI-1")
+        assert row.sku == "ADI-1"
+        assert row.source_item_id == "1001"
+        assert row.days_since_last_sale is None
+        assert row.total_stock == 25
+        assert any(item.sku == "TS:187301" for item in rows)
+
+
+def test_sparse_wide_stock_avoids_zero_rows(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    stock = _xlsx(
+        ["COD_BARRA", "TALLE", "Deposito", "Calle 12", "Gonnet"],
+        [["SKU-MATRIX", 42, 4, 0, 2]],
+    )
+    uploaded = client.post(
+        f"/v2/excel-batches/{batch['id']}/stock",
+        headers=headers,
+        files={"file": ("stock_matricial.xlsx", stock)},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    assert uploaded.json()["row_count"] == 2
+
+
+def test_coverage_uses_each_branch_working_calendar():
+    start = datetime(2026, 8, 9).date()  # domingo
+    six_days = _working_days_through_freight_cycles(
+        start=start,
+        working_days=[0, 1, 2, 3, 4, 5],
+        shipment_weekdays={0, 2, 4},
+        cycles=1,
+    )
+    seven_days = _working_days_through_freight_cycles(
+        start=start,
+        working_days=[0, 1, 2, 3, 4, 5, 6],
+        shipment_weekdays={0, 2, 4},
+        cycles=1,
+    )
+    assert six_days == 1
+    assert seven_days == 2
+
+
+def test_active_transfers_reserve_only_the_unreceived_quantity(client):
+    _login(client)
+    with SessionLocal() as db:
+        origin = db.query(BranchV2).filter_by(code="DEPOSITO").one()
+        destination = db.query(BranchV2).filter_by(code="CALLE_12").one()
+        owner = db.query(UserV2).filter_by(email="owner@test.local").one()
+        db.add(
+            TransferV2(
+                origin_branch_id=origin.id,
+                destination_branch_id=destination.id,
+                sku="SKU-COMMITTED",
+                size="42",
+                transfer_type="CUSTOMER_REQUEST",
+                status="PARTIALLY_RECEIVED",
+                fulfillment_status="COMPLETE",
+                needed_quantity=4,
+                requested_quantity=4,
+                approved_quantity=4,
+                dispatched_quantity=4,
+                received_quantity=1,
+                created_by_id=owner.id,
+            )
+        )
+        db.commit()
+        outgoing, incoming = _active_commitments(db)
+        assert outgoing[(origin.id, "SKU-COMMITTED", "42")] == 3
+        assert incoming[(destination.id, "SKU-COMMITTED", "42")] == 3
+
+
+def test_zero_quantity_with_amount_is_reported_as_commercial_adjustment(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    sales = _xlsx(
+        [
+            "sucursal",
+            "codigo de barras",
+            "talles",
+            "cantidad",
+            "importe",
+        ],
+        [["14-Outlet Gonnet", "SKU-AJUSTE", "UNI", 0, -2500]],
+    )
+
+    response = client.post(
+        f"/v2/excel-batches/{batch['id']}/sales",
+        headers=headers,
+        files={"file": ("ventas.xlsx", sales)},
+    )
+
+    assert response.status_code == 201, response.text
+    warning = response.json()["errors"][0]
+    assert warning["code"] == "ZERO_QUANTITY_ROWS"
+    assert warning["zero_quantity_rows"] == 1
+    assert warning["nonzero_amount_rows"] == 1
+
+
+def test_outlet_marker_in_real_description_blocks_line_branch(client):
+    owner = _login(client)
+    headers = _auth(owner["access_token"])
+    batch = client.post(
+        "/v2/excel-batches",
+        headers=headers,
+        json={
+            "mode": "CENTRALIZED",
+            "period_from": "2026-07-21",
+            "period_to": "2026-07-27",
+        },
+    ).json()
+    sales = _xlsx(
+        [
+            "sucursal",
+            "codigo de barras",
+            "descripcion",
+            "talles",
+            "cantidad",
+        ],
+        [["Calle 12", "SKU-OUTLET-DESC", "%%%Producto", 40, 3]],
+    )
+    stock = _xlsx(
+        ["SUCURSAL", "COD_BARRA", "TALLE", "Cantidad"],
+        [
+            ["Deposito", "SKU-OUTLET-DESC", 40, 5],
+            ["Calle 12", "SKU-OUTLET-DESC", 40, 0],
+        ],
+    )
+    sales_response = client.post(
+        f"/v2/excel-batches/{batch['id']}/sales",
+        headers=headers,
+        files={"file": ("ventas.xlsx", sales)},
+    )
+    stock_response = client.post(
+        f"/v2/excel-batches/{batch['id']}/stock",
+        headers=headers,
+        files={"file": ("stock.xlsx", stock)},
+    )
+    assert sales_response.status_code == 201, sales_response.text
+    assert stock_response.status_code == 201, stock_response.text
+
+    analysis = client.post(
+        f"/v2/excel-batches/{batch['id']}/analyze",
+        headers=headers,
+    )
+
+    assert analysis.status_code == 201, analysis.text
+    payload = analysis.json()
+    assert payload["recommendations"] == []
+    assert payload["needs"][0]["fulfillment_status"] == (
+        "BLOCKED_OUTLET_POLICY"
+    )
 
 
 def test_catalog_contains_real_locations(client):
@@ -263,6 +625,11 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
     assert editable_f8.json()["editable"] is True
     assert recommendation["quantity"] == 3
     assert recommendation["max_quantity"] == 3
+    preaccepted = client.post(
+        f"/v2/excel-batches/{batch_id}/accept",
+        headers=headers,
+    )
+    assert preaccepted.status_code == 200, preaccepted.text
     reduced = client.patch(
         f"/v2/excel-batches/{batch_id}/recommendations/{recommendation['id']}",
         headers=headers,
@@ -270,6 +637,11 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
     )
     assert reduced.status_code == 200, reduced.text
     assert reduced.json()["rows"][0]["quantity"] == 2
+    invalidated = client.get(
+        f"/v2/excel-batches/{batch_id}", headers=headers
+    ).json()
+    assert invalidated["accepted_at"] is None
+    assert invalidated["accepted_revision"] is None
     restored = client.patch(
         f"/v2/excel-batches/{batch_id}/recommendations/{recommendation['id']}",
         headers=headers,
@@ -296,6 +668,12 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
         },
     )
     assert manager_created.status_code == 201, manager_created.text
+    accepted = client.post(
+        f"/v2/excel-batches/{batch_id}/accept",
+        headers=headers,
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["accepted_revision"] == accepted.json()["f8_revision"]
     distributed = client.post(
         f"/v2/excel-batches/{batch_id}/distribute",
         headers=headers,
@@ -668,6 +1046,16 @@ def test_distribution_is_idempotent_and_targets_branch_notifications(client):
         headers=owner_headers,
     ).json() == []
 
+    blocked_distribution = client.post(
+        f"/v2/excel-batches/{batch_id}/distribute",
+        headers=owner_headers,
+    )
+    assert blocked_distribution.status_code == 409
+    accepted = client.post(
+        f"/v2/excel-batches/{batch_id}/accept",
+        headers=owner_headers,
+    )
+    assert accepted.status_code == 200, accepted.text
     distributed = client.post(
         f"/v2/excel-batches/{batch_id}/distribute",
         headers=owner_headers,
