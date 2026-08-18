@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import unicodedata
 from collections import defaultdict
+from math import ceil
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.authorization import UserRole
@@ -29,6 +31,7 @@ def get_intelligence_dashboard(
     *,
     actor: UserV2,
     batch_id: int | None = None,
+    lists_limit: int | None = None,
 ) -> dict:
     branch = _actor_branch(db, actor)
     batch = _select_batch(
@@ -115,11 +118,15 @@ def get_intelligence_dashboard(
         details=visible_details,
         branches=branches,
     )
-    products = _build_products(
-        db,
-        batch=batch,
-        details=visible_details,
-        branches=branches,
+    products = (
+        _build_products(
+            db,
+            batch=batch,
+            details=visible_details,
+            branches=branches,
+        )
+        if lists_limit is None
+        else []
     )
     outlet_conflicts_by_branch: dict[str, int] = defaultdict(int)
     for alert in alerts:
@@ -131,7 +138,7 @@ def get_intelligence_dashboard(
             summary["branch_code"],
             0,
         )
-    return {
+    payload = {
         "scope": scope,
         "batch": {
             "id": batch.id,
@@ -152,6 +159,220 @@ def get_intelligence_dashboard(
         "alerts": alerts,
         "products": products,
     }
+    if lists_limit is not None:
+        payload["alerts"] = alerts[:lists_limit]
+        payload["products"] = products[:lists_limit]
+    return payload
+
+
+def get_intelligence_items_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    kind: str,
+    batch_id: int | None = None,
+    page: int = 1,
+    page_size: int = 40,
+    search: str | None = None,
+    branch_code: str | None = None,
+    status: str | None = None,
+) -> dict:
+    if kind == "products" and (status or "").strip().upper() != "OUTLET":
+        return _get_products_page(
+            db,
+            actor=actor,
+            batch_id=batch_id,
+            page=page,
+            page_size=page_size,
+            search=search,
+            branch_code=branch_code,
+            status=status,
+        )
+    dashboard = get_intelligence_dashboard(
+        db,
+        actor=actor,
+        batch_id=batch_id,
+    )
+    items = list(dashboard["alerts"] if kind == "alerts" else dashboard["products"])
+    normalized_search = (search or "").strip().casefold()
+    normalized_branch = (branch_code or "").strip().upper()
+    normalized_status = (status or "").strip().upper()
+
+    if normalized_search:
+        items = [
+            item
+            for item in items
+            if normalized_search
+            in " ".join(
+                str(item.get(key) or "")
+                for key in (
+                    "sku",
+                    "size",
+                    "description",
+                    "brand",
+                    "category",
+                    "branch_code",
+                    "branch_name",
+                    "reason",
+                    "recommendation",
+                )
+            ).casefold()
+        ]
+    if normalized_branch:
+        items = [
+            item
+            for item in items
+            if str(item.get("branch_code") or "").upper() == normalized_branch
+        ]
+    if normalized_status:
+        if kind == "alerts":
+            if normalized_status == "OUTLET":
+                items = [
+                    item
+                    for item in items
+                    if item.get("reason_code")
+                    in {"OUTLET_POLICY", "OUTLET_IN_LINE_STORE"}
+                ]
+            else:
+                items = [
+                    item
+                    for item in items
+                    if str(item.get("severity") or "").upper()
+                    == normalized_status
+                ]
+        elif normalized_status == "UNRESOLVED":
+            items = [item for item in items if int(item.get("residual_quantity") or 0) > 0]
+        elif normalized_status == "ALLOCATED":
+            items = [item for item in items if int(item.get("allocated_quantity") or 0) > 0]
+        elif normalized_status == "PARTIAL":
+            items = [
+                item
+                for item in items
+                if str(item.get("fulfillment_status") or "").upper() == "PARTIAL"
+            ]
+        elif normalized_status == "OUTLET":
+            outlet_keys = {
+                (item["branch_code"], item["sku"], item["size"])
+                for item in dashboard["alerts"]
+                if item.get("reason_code")
+                in {"OUTLET_POLICY", "OUTLET_IN_LINE_STORE"}
+            }
+            items = [
+                item
+                for item in items
+                if (item["branch_code"], item["sku"], item["size"])
+                in outlet_keys
+            ]
+
+    total = len(items)
+    start = (page - 1) * page_size
+    page_items = items[start : start + page_size]
+    total_pages = ceil(total / page_size) if total else 0
+    return {
+        "items": page_items,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_previous": page > 1 and total > 0,
+    }
+
+
+def _get_products_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    batch_id: int | None,
+    page: int,
+    page_size: int,
+    search: str | None,
+    branch_code: str | None,
+    status: str | None,
+) -> dict:
+    actor_branch = _actor_branch(db, actor)
+    batch = _select_batch(
+        db,
+        actor=actor,
+        branch=actor_branch,
+        batch_id=batch_id,
+    )
+    if batch is None:
+        return _page_result([], page=page, page_size=page_size, total=0)
+    details = list((batch.analysis_snapshot or {}).get("details", []))
+    visible_codes = _visible_branch_codes(
+        db,
+        actor=actor,
+        branch=actor_branch,
+        batch=batch,
+        details=details,
+    )
+    items = [item for item in details if item.get("branch") in visible_codes]
+    normalized_search = (search or "").strip().casefold()
+    if normalized_search:
+        items = [
+            item
+            for item in items
+            if normalized_search
+            in " ".join(
+                str(item.get(key) or "")
+                for key in (
+                    "sku",
+                    "size",
+                    "description",
+                    "brand",
+                    "category",
+                    "branch",
+                )
+            ).casefold()
+        ]
+    normalized_branch = (branch_code or "").strip().upper()
+    if normalized_branch:
+        items = [
+            item
+            for item in items
+            if str(item.get("branch") or "").upper() == normalized_branch
+        ]
+    normalized_status = (status or "").strip().upper()
+    if normalized_status == "UNRESOLVED":
+        items = [item for item in items if _number(item, "residual_quantity") > 0]
+    elif normalized_status == "ALLOCATED":
+        items = [item for item in items if _number(item, "allocated_quantity") > 0]
+    elif normalized_status == "PARTIAL":
+        items = [
+            item
+            for item in items
+            if str(item.get("fulfillment_status") or "").upper() == "PARTIAL"
+        ]
+    total = len(items)
+    start = (page - 1) * page_size
+    page_details = items[start : start + page_size]
+    branches = {
+        item.code: item
+        for item in db.query(BranchV2)
+        .filter(BranchV2.code.in_(visible_codes))
+        .all()
+    }
+    products = _build_products(
+        db,
+        batch=batch,
+        details=page_details,
+        branches=branches,
+    )
+    return _page_result(products, page=page, page_size=page_size, total=total)
+
+
+def _page_result(items: list, *, page: int, page_size: int, total: int) -> dict:
+    total_pages = ceil(total / page_size) if total else 0
+    return {
+        "items": items,
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_previous": page > 1 and total > 0,
+    }
 
 
 def _build_products(
@@ -161,16 +382,33 @@ def _build_products(
     details: list[dict],
     branches: dict[str, BranchV2],
 ) -> list[dict]:
+    skus = {str(item.get("sku") or "") for item in details}
     catalog = {
         row.sku: row
         for row in db.query(ExcelCatalogRowV2)
-        .filter(ExcelCatalogRowV2.batch_id == batch.id)
+        .filter(
+            ExcelCatalogRowV2.batch_id == batch.id,
+            ExcelCatalogRowV2.sku.in_(skus),
+        )
         .all()
     }
+    recommendation_conditions = [
+        and_(
+            RecommendationV2.destination_branch == str(item.get("branch") or ""),
+            RecommendationV2.sku == str(item.get("sku") or ""),
+            RecommendationV2.size == str(item.get("size") or ""),
+        )
+        for item in details
+    ]
     recommendations = (
         db.query(RecommendationV2)
-        .filter(RecommendationV2.run_id == batch.run_id)
+        .filter(
+            RecommendationV2.run_id == batch.run_id,
+            or_(*recommendation_conditions),
+        )
         .all()
+        if recommendation_conditions
+        else []
     )
     origins: dict[tuple[str, str, str], set[str]] = defaultdict(set)
     for row in recommendations:

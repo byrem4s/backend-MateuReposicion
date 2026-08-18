@@ -124,6 +124,17 @@ class F8RecommendationListSchema(BaseModel):
     rows: list[F8RecommendationRowSchema]
 
 
+class F8RecommendationPageSchema(BaseModel):
+    editable: bool
+    items: list[F8RecommendationRowSchema]
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1)
+    total: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
+    has_next: bool
+    has_previous: bool
+
+
 class F8ManualVariantSchema(BaseModel):
     origin: str
     origin_name: str
@@ -144,6 +155,17 @@ class F8ManualBranchSchema(BaseModel):
 class F8ManualOptionsSchema(BaseModel):
     variants: list[F8ManualVariantSchema]
     destinations: list[F8ManualBranchSchema]
+
+
+class F8ManualOptionsPageSchema(BaseModel):
+    items: list[F8ManualVariantSchema]
+    destinations: list[F8ManualBranchSchema]
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1)
+    total: int = Field(ge=0)
+    total_pages: int = Field(ge=0)
+    has_next: bool
+    has_previous: bool
 
 
 class ExcelFileErrorSchema(BaseModel):

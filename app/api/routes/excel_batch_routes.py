@@ -6,6 +6,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     UploadFile,
     status,
 )
@@ -20,10 +21,14 @@ from app.api.schemas.excel_batch_schema import (
     ExcelBatchSchema,
     ExcelUploadSchema,
     F8ManualOptionsSchema,
+    F8ManualOptionsPageSchema,
     F8RecommendationCreateSchema,
     F8RecommendationListSchema,
+    F8RecommendationPageSchema,
+    F8RecommendationRowSchema,
     F8RecommendationUpdateSchema,
 )
+from app.api.schemas.pagination_schema import PageSchema, page_payload
 from app.core.authorization import UserRole
 from app.db.models.v2_model import UserV2
 from app.services.excel_batch_service import (
@@ -42,7 +47,10 @@ from app.services.excel_batch_service import (
     add_f8_recommendation,
     accept_f8,
     list_f8_recommendations,
+    list_f8_recommendations_page,
+    list_batches_page,
     manual_f8_options,
+    manual_f8_options_page,
     remove_f8_recommendation,
     list_batches_for_actor,
     serialize_batch,
@@ -84,6 +92,29 @@ def batches(
             serialize_batch(db, batch)
             for batch in list_batches_for_actor(db, actor=actor)
         ]
+    except PermissionError as error:
+        _raise_error(error)
+
+
+@router.get("/page", response_model=PageSchema[ExcelBatchSchema])
+def batches_page(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    batch_status: str | None = Query(default=None, alias="status"),
+    mode: str | None = Query(default=None),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        rows, total = list_batches_page(
+            db, actor=actor, page=page, page_size=page_size,
+            search=search, status=batch_status, mode=mode,
+        )
+        return page_payload(
+            [serialize_batch(db, row) for row in rows],
+            page=page, page_size=page_size, total=total,
+        )
     except PermissionError as error:
         _raise_error(error)
 
@@ -352,6 +383,33 @@ def f8_recommendations(
 
 
 @router.get(
+    "/{batch_id}/recommendations/page",
+    response_model=F8RecommendationPageSchema,
+)
+def paged_f8_recommendations(
+    batch_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=40, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    origin: str | None = Query(default=None, max_length=80),
+    destination: str | None = Query(default=None, max_length=80),
+    fulfillment_status: str | None = Query(default=None, alias="status"),
+    source_type: str | None = Query(default=None),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        return list_f8_recommendations_page(
+            db, actor=actor, batch=batch, page=page, page_size=page_size,
+            search=search, origin=origin, destination=destination,
+            fulfillment_status=fulfillment_status, source_type=source_type,
+        )
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+
+
+@router.get(
     "/{batch_id}/recommendations/manual-options",
     response_model=F8ManualOptionsSchema,
 )
@@ -363,6 +421,30 @@ def f8_manual_options(
     try:
         batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
         return manual_f8_options(db, actor=actor, batch=batch)
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+
+
+@router.get(
+    "/{batch_id}/recommendations/manual-options/page",
+    response_model=F8ManualOptionsPageSchema,
+)
+def paged_f8_manual_options(
+    batch_id: int,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    origin: str | None = Query(default=None, max_length=80),
+    category: str | None = Query(default=None, max_length=120),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        return manual_f8_options_page(
+            db, actor=actor, batch=batch, page=page, page_size=page_size,
+            search=search, origin=origin, category=category,
+        )
     except (LookupError, PermissionError, RuntimeError, ValueError) as error:
         _raise_error(error)
 
@@ -394,6 +476,29 @@ def create_f8_recommendation(
         _raise_error(error)
 
 
+@router.post(
+    "/{batch_id}/recommendations/compact",
+    response_model=F8RecommendationRowSchema,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_compact_f8_recommendation(
+    batch_id: int,
+    payload: F8RecommendationCreateSchema,
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        return add_f8_recommendation(
+            db, actor=actor, batch=batch,
+            origin_code=payload.origin, destination_code=payload.destination,
+            sku=payload.sku, size=payload.size, quantity=payload.quantity,
+            serialize_result=False,
+        )
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+
+
 @router.patch(
     "/{batch_id}/recommendations/{recommendation_id}",
     response_model=F8RecommendationListSchema,
@@ -418,6 +523,28 @@ def edit_f8_recommendation(
         _raise_error(error)
 
 
+@router.patch(
+    "/{batch_id}/recommendations/{recommendation_id}/quantity",
+    response_model=F8RecommendationRowSchema,
+)
+def edit_compact_f8_recommendation(
+    batch_id: int,
+    recommendation_id: int,
+    payload: F8RecommendationUpdateSchema,
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        return update_f8_recommendation(
+            db, actor=actor, batch=batch,
+            recommendation_id=recommendation_id, quantity=payload.quantity,
+            serialize_result=False,
+        )
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+
+
 @router.delete(
     "/{batch_id}/recommendations/{recommendation_id}",
     response_model=F8RecommendationListSchema,
@@ -435,6 +562,27 @@ def delete_f8_recommendation(
             actor=actor,
             batch=batch,
             recommendation_id=recommendation_id,
+        )
+    except (LookupError, PermissionError, RuntimeError, ValueError) as error:
+        _raise_error(error)
+
+
+@router.delete(
+    "/{batch_id}/recommendations/{recommendation_id}/compact",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_compact_f8_recommendation(
+    batch_id: int,
+    recommendation_id: int,
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        batch = get_batch_for_actor(db, actor=actor, batch_id=batch_id)
+        remove_f8_recommendation(
+            db, actor=actor, batch=batch,
+            recommendation_id=recommendation_id,
+            serialize_result=False,
         )
     except (LookupError, PermissionError, RuntimeError, ValueError) as error:
         _raise_error(error)

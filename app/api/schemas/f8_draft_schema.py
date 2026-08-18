@@ -2,7 +2,7 @@ from datetime import datetime
 
 from typing import List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class F8DraftRowBaseSchema(BaseModel):
@@ -37,17 +37,19 @@ class F8DraftRowUpdateSchema(BaseModel):
 
 class F8DraftRowSchema(F8DraftRowBaseSchema):
 
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     draft_id: int
     row_order: int
     created_at: datetime
     updated_at: datetime
 
-    class Config:
-        from_attributes = True
 
 
 class F8DraftSchema(BaseModel):
+
+    model_config = ConfigDict(from_attributes=True)
 
     id: int
     execution_id: int
@@ -58,6 +60,3 @@ class F8DraftSchema(BaseModel):
     updated_at: datetime
     confirmed_at: Optional[datetime] = None
     rows: List[F8DraftRowSchema]
-
-    class Config:
-        from_attributes = True

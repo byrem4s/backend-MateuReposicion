@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.authorization import UserRole
@@ -320,6 +321,48 @@ def list_batches_for_actor(
     elif actor.role not in MANAGER_ROLES:
         raise PermissionError("No tenés acceso a los lotes de Excel")
     return rows
+
+
+def list_batches_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    page: int,
+    page_size: int,
+    search: str | None = None,
+    status: str | None = None,
+    mode: str | None = None,
+) -> tuple[list[ExcelBatchV2], int]:
+    rows = list_batches_for_actor(db, actor=actor)
+    normalized_search = (search or "").strip().casefold()
+    normalized_status = (status or "").strip().upper()
+    normalized_mode = (mode or "").strip().upper()
+    if normalized_search:
+        rows = [
+            row for row in rows
+            if normalized_search in " ".join((
+                row.public_id,
+                row.period_from.isoformat(),
+                row.period_to.isoformat(),
+                row.status,
+                row.mode,
+            )).casefold()
+        ]
+    if normalized_status:
+        if normalized_status == "DISTRIBUTED":
+            rows = [row for row in rows if row.distributed_at is not None]
+        elif normalized_status == "UNDISTRIBUTED":
+            rows = [
+                row for row in rows
+                if row.completed_at is not None and row.distributed_at is None
+            ]
+        else:
+            rows = [row for row in rows if row.status == normalized_status]
+    if normalized_mode:
+        rows = [row for row in rows if row.mode == normalized_mode]
+    total = len(rows)
+    start = (page - 1) * page_size
+    return rows[start:start + page_size], total
 
 
 def import_sales_file(
@@ -944,6 +987,80 @@ def list_f8_recommendations(
     return _serialize_f8_recommendations(db, batch)
 
 
+def list_f8_recommendations_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    batch: ExcelBatchV2,
+    page: int,
+    page_size: int,
+    search: str | None = None,
+    origin: str | None = None,
+    destination: str | None = None,
+    fulfillment_status: str | None = None,
+    source_type: str | None = None,
+) -> dict:
+    _require_manager(actor)
+    _require_completed_batch(batch)
+    query = db.query(RecommendationV2).filter(
+        RecommendationV2.run_id == batch.run_id
+    )
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        query = query.filter(or_(
+            RecommendationV2.sku.ilike(pattern),
+            RecommendationV2.size.ilike(pattern),
+            RecommendationV2.origin_branch.ilike(pattern),
+            RecommendationV2.destination_branch.ilike(pattern),
+            RecommendationV2.reason.ilike(pattern),
+        ))
+    if origin:
+        query = query.filter(
+            RecommendationV2.origin_branch == origin.strip().upper()
+        )
+    if destination:
+        query = query.filter(
+            RecommendationV2.destination_branch == destination.strip().upper()
+        )
+    if fulfillment_status:
+        query = query.filter(
+            RecommendationV2.fulfillment_status
+            == fulfillment_status.strip().upper()
+        )
+    if source_type:
+        query = query.filter(
+            RecommendationV2.source_type == source_type.strip().upper()
+        )
+    total = query.count()
+    rows = (
+        query.order_by(
+            RecommendationV2.destination_branch.asc(),
+            RecommendationV2.sku.asc(),
+            RecommendationV2.size.asc(),
+            RecommendationV2.origin_branch.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    total_pages = (total + page_size - 1) // page_size if total else 0
+    context = _f8_page_context(db, batch, rows)
+    return {
+        "editable": batch.distributed_at is None,
+        "items": [
+            _serialize_f8_recommendation(db, batch, row, context=context)
+            for row in rows
+        ],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_previous": page > 1 and total_pages > 0,
+    }
+
+
 def accept_f8(
     db: Session,
     *,
@@ -1078,6 +1195,96 @@ def manual_f8_options(
     }
 
 
+def manual_f8_options_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    batch: ExcelBatchV2,
+    page: int,
+    page_size: int,
+    search: str | None = None,
+    origin: str | None = None,
+    category: str | None = None,
+) -> dict:
+    _require_manager(actor)
+    _require_editable_batch(batch)
+    branches = {
+        branch.id: branch
+        for branch in db.query(BranchV2)
+        .filter(BranchV2.active.is_(True))
+        .all()
+    }
+    query = db.query(ExcelStockRowV2).filter(
+        ExcelStockRowV2.batch_id == batch.id,
+        ExcelStockRowV2.physical_stock > 0,
+    )
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        query = query.filter(or_(
+            ExcelStockRowV2.sku.ilike(pattern),
+            ExcelStockRowV2.size.ilike(pattern),
+            ExcelStockRowV2.description.ilike(pattern),
+            ExcelStockRowV2.brand.ilike(pattern),
+        ))
+    if origin:
+        query = query.filter(
+            ExcelStockRowV2.branch_id == _resolve_branch(db, origin).id
+        )
+    if category:
+        query = query.filter(
+            ExcelStockRowV2.category.ilike(f"%{category.strip()}%")
+        )
+    total = query.count()
+    candidates = (
+        query.order_by(
+            ExcelStockRowV2.sku.asc(),
+            ExcelStockRowV2.size.asc(),
+            ExcelStockRowV2.branch_id.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    items = []
+    for row in candidates:
+        branch = branches.get(row.branch_id)
+        if branch is None:
+            continue
+        available = _manual_available_quantity(db, batch, branch, row.sku, row.size)
+        if available <= 0:
+            continue
+        items.append({
+            "origin": branch.code,
+            "origin_name": branch.name,
+            "sku": row.sku,
+            "size": row.size,
+            "description": row.description,
+            "brand": row.brand,
+            "category": row.category,
+            "available_quantity": available,
+        })
+    total_pages = (total + page_size - 1) // page_size if total else 0
+    return {
+        "items": items,
+        "destinations": [
+            {
+                "code": branch.code,
+                "name": branch.name,
+                "is_outlet": branch.is_outlet,
+            }
+            for branch in sorted(branches.values(), key=lambda item: item.name)
+            if not branch.is_depot or branch.is_selling
+        ],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_previous": page > 1 and total_pages > 0,
+    }
+
+
 def add_f8_recommendation(
     db: Session,
     *,
@@ -1088,6 +1295,7 @@ def add_f8_recommendation(
     sku: str,
     size: str,
     quantity: int,
+    serialize_result: bool = True,
 ) -> dict:
     _require_manager(actor)
     _require_editable_batch(batch)
@@ -1219,7 +1427,10 @@ def add_f8_recommendation(
         },
     )
     db.commit()
-    return _serialize_f8_recommendations(db, batch)
+    db.refresh(row)
+    if serialize_result:
+        return _serialize_f8_recommendations(db, batch)
+    return _serialize_f8_recommendation(db, batch, row)
 
 
 def update_f8_recommendation(
@@ -1229,6 +1440,7 @@ def update_f8_recommendation(
     batch: ExcelBatchV2,
     recommendation_id: int,
     quantity: int,
+    serialize_result: bool = True,
 ) -> dict:
     _require_manager(actor)
     _require_editable_batch(batch)
@@ -1264,7 +1476,10 @@ def update_f8_recommendation(
     )
     db.commit()
     db.refresh(batch)
-    return _serialize_f8_recommendations(db, batch)
+    db.refresh(recommendation)
+    if serialize_result:
+        return _serialize_f8_recommendations(db, batch)
+    return _serialize_f8_recommendation(db, batch, recommendation)
 
 
 def remove_f8_recommendation(
@@ -1273,7 +1488,8 @@ def remove_f8_recommendation(
     actor: UserV2,
     batch: ExcelBatchV2,
     recommendation_id: int,
-) -> dict:
+    serialize_result: bool = True,
+) -> dict | None:
     _require_manager(actor)
     _require_editable_batch(batch)
     recommendation = _batch_recommendation(
@@ -1306,7 +1522,9 @@ def remove_f8_recommendation(
     _mark_f8_changed(batch)
     db.commit()
     db.refresh(batch)
-    return _serialize_f8_recommendations(db, batch)
+    if serialize_result:
+        return _serialize_f8_recommendations(db, batch)
+    return None
 
 
 def _require_completed_batch(batch: ExcelBatchV2) -> None:
@@ -1357,22 +1575,36 @@ def _serialize_f8_recommendations(
     return {
         "editable": batch.distributed_at is None,
         "rows": [
-            {
-                "id": row.id,
-                "origin": row.origin_branch,
-                "destination": row.destination_branch,
-                "sku": row.sku,
-                "size": row.size,
-                "quantity": row.recommended_quantity,
-                "max_quantity": _maximum_editable_quantity(db, batch, row),
-                "needed_quantity": row.needed_quantity,
-                "fulfillment_status": row.fulfillment_status,
-                "priority_score": row.priority_score,
-                "reason": row.reason,
-                "source_type": row.source_type or "ALGORITHM",
-            }
+            _serialize_f8_recommendation(db, batch, row)
             for row in rows
         ],
+    }
+
+
+def _serialize_f8_recommendation(
+    db: Session,
+    batch: ExcelBatchV2,
+    row: RecommendationV2,
+    context: dict | None = None,
+) -> dict:
+    return {
+        "id": row.id,
+        "origin": row.origin_branch,
+        "destination": row.destination_branch,
+        "sku": row.sku,
+        "size": row.size,
+        "quantity": row.recommended_quantity,
+        "max_quantity": _maximum_editable_quantity(
+            db,
+            batch,
+            row,
+            context=context,
+        ),
+        "needed_quantity": row.needed_quantity,
+        "fulfillment_status": row.fulfillment_status,
+        "priority_score": row.priority_score,
+        "reason": row.reason,
+        "source_type": row.source_type or "ALGORITHM",
     }
 
 
@@ -1380,32 +1612,47 @@ def _maximum_editable_quantity(
     db: Session,
     batch: ExcelBatchV2,
     recommendation: RecommendationV2,
+    context: dict | None = None,
 ) -> int:
-    need_allocated = sum(
-        row.recommended_quantity
-        for row in db.query(RecommendationV2)
-        .filter(
-            RecommendationV2.run_id == batch.run_id,
-            RecommendationV2.destination_branch
-            == recommendation.destination_branch,
-            RecommendationV2.sku == recommendation.sku,
-            RecommendationV2.size == recommendation.size,
+    need_key = (
+        recommendation.destination_branch,
+        recommendation.sku,
+        recommendation.size,
+    )
+    need_allocated = (
+        context["need_allocated"].get(need_key, 0)
+        if context is not None
+        else sum(
+            row.recommended_quantity
+            for row in db.query(RecommendationV2)
+            .filter(
+                RecommendationV2.run_id == batch.run_id,
+                RecommendationV2.destination_branch
+                == recommendation.destination_branch,
+                RecommendationV2.sku == recommendation.sku,
+                RecommendationV2.size == recommendation.size,
+            )
+            .all()
         )
-        .all()
     )
     maximum_by_need = recommendation.recommended_quantity + max(
         recommendation.needed_quantity - need_allocated,
         0,
     )
     origin = (
-        db.query(BranchV2)
+        context["branches"].get(recommendation.origin_branch)
+        if context is not None
+        else db.query(BranchV2)
         .filter(BranchV2.code == recommendation.origin_branch)
         .first()
     )
     stock = None
     if origin is not None:
+        stock_key = (origin.id, recommendation.sku, recommendation.size)
         stock = (
-            db.query(ExcelStockRowV2)
+            context["stock"].get(stock_key)
+            if context is not None
+            else db.query(ExcelStockRowV2)
             .filter(
                 ExcelStockRowV2.batch_id == batch.id,
                 ExcelStockRowV2.branch_id == origin.id,
@@ -1441,23 +1688,36 @@ def _maximum_editable_quantity(
         stock.physical_stock
         - stock.reserved_stock
         - stock.outbound_stock
-        - _active_commitments(db)[0].get(
+        - (
+            context["commitments"]
+            if context is not None
+            else _active_commitments(db)[0]
+        ).get(
             (origin.id, recommendation.sku, recommendation.size),
             0,
         )
         - reserve,
         0,
     )
-    outgoing = sum(
-        row.recommended_quantity
-        for row in db.query(RecommendationV2)
-        .filter(
-            RecommendationV2.run_id == batch.run_id,
-            RecommendationV2.origin_branch == recommendation.origin_branch,
-            RecommendationV2.sku == recommendation.sku,
-            RecommendationV2.size == recommendation.size,
+    outgoing_key = (
+        recommendation.origin_branch,
+        recommendation.sku,
+        recommendation.size,
+    )
+    outgoing = (
+        context["outgoing"].get(outgoing_key, 0)
+        if context is not None
+        else sum(
+            row.recommended_quantity
+            for row in db.query(RecommendationV2)
+            .filter(
+                RecommendationV2.run_id == batch.run_id,
+                RecommendationV2.origin_branch == recommendation.origin_branch,
+                RecommendationV2.sku == recommendation.sku,
+                RecommendationV2.size == recommendation.size,
+            )
+            .all()
         )
-        .all()
     )
     maximum_by_supply = (
         recommendation.recommended_quantity + max(transferable - outgoing, 0)
@@ -1467,6 +1727,63 @@ def _maximum_editable_quantity(
         recommendation.recommended_quantity,
         1,
     )
+
+
+def _f8_page_context(
+    db: Session,
+    batch: ExcelBatchV2,
+    rows: list[RecommendationV2],
+) -> dict:
+    branches = {
+        branch.code: branch
+        for branch in db.query(BranchV2)
+        .filter(
+            BranchV2.code.in_({row.origin_branch for row in rows})
+        )
+        .all()
+    }
+    stock_conditions = []
+    for row in rows:
+        branch = branches.get(row.origin_branch)
+        if branch is not None:
+            stock_conditions.append(and_(
+                ExcelStockRowV2.branch_id == branch.id,
+                ExcelStockRowV2.sku == row.sku,
+                ExcelStockRowV2.size == row.size,
+            ))
+    stock_rows = (
+        db.query(ExcelStockRowV2)
+        .filter(
+            ExcelStockRowV2.batch_id == batch.id,
+            or_(*stock_conditions),
+        )
+        .all()
+        if stock_conditions
+        else []
+    )
+    recommendation_rows = (
+        db.query(RecommendationV2)
+        .filter(RecommendationV2.run_id == batch.run_id)
+        .all()
+    )
+    need_allocated: dict[tuple[str, str, str], int] = defaultdict(int)
+    outgoing: dict[tuple[str, str, str], int] = defaultdict(int)
+    for item in recommendation_rows:
+        need_allocated[
+            (item.destination_branch, item.sku, item.size)
+        ] += item.recommended_quantity
+        outgoing[
+            (item.origin_branch, item.sku, item.size)
+        ] += item.recommended_quantity
+    return {
+        "branches": branches,
+        "stock": {
+            (item.branch_id, item.sku, item.size): item for item in stock_rows
+        },
+        "need_allocated": need_allocated,
+        "outgoing": outgoing,
+        "commitments": _active_commitments(db)[0],
+    }
 
 
 def _manual_available_quantity(
@@ -1545,7 +1862,7 @@ def _manual_branch_reserve(
     )
     daily_rate = sale.units_sold / observed_days
     reserve_horizon = _working_days_through_freight_cycles(
-        start=date.today(),
+        start=_analysis_reference_date(batch),
         working_days=origin.working_days,
         shipment_weekdays=_shipment_weekdays(get_rule_map(db)),
         cycles=1,
@@ -2590,6 +2907,7 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
     rule_map = get_rule_map(db)
     shipment_weekdays = _shipment_weekdays(rule_map)
     coverage_cycles = max(int(rule_map.get("coverage_freight_cycles", 3)), 1)
+    reference_date = _analysis_reference_date(batch)
     outgoing_commitments, incoming_commitments = _active_commitments(db)
     rates: dict[tuple[int, str, str], float] = {}
     needs: list[DemandNeed] = []
@@ -2628,7 +2946,7 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
             + incoming_commitments.get(variant_key, 0)
         )
         target_days = _working_days_through_freight_cycles(
-            start=date.today(),
+            start=reference_date,
             working_days=branch.working_days,
             shipment_weekdays=shipment_weekdays,
             cycles=coverage_cycles,
@@ -2724,7 +3042,7 @@ def _calculate_analysis(db: Session, batch: ExcelBatchV2):
             ),
             is_depot=branches[row.branch_id].is_depot,
             reserve_horizon_days=_working_days_through_freight_cycles(
-                start=date.today(),
+                start=reference_date,
                 working_days=branches[row.branch_id].working_days,
                 shipment_weekdays=shipment_weekdays,
                 cycles=1,
@@ -3374,6 +3692,13 @@ def _working_days_through_freight_cycles(
     for _ in range(max(cycles, 1)):
         end = _next_freight_day(end, shipment_weekdays)
     return max(_operating_days(start, end, working_days), 1)
+
+
+def _analysis_reference_date(batch: ExcelBatchV2) -> date:
+    """Anchor logistics to the stock cut so a batch is reproducible."""
+    if batch.stock_snapshot_at is not None:
+        return batch.stock_snapshot_at.date()
+    return batch.period_to
 
 
 def _next_freight_day(

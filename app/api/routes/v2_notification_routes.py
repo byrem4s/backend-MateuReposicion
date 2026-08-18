@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, get_db
@@ -8,7 +9,8 @@ from app.api.schemas.v2_notification_schema import (
     UnreadNotificationCountSchema,
     UserNotificationSchema,
 )
-from app.db.models.v2_model import UserV2
+from app.api.schemas.pagination_schema import PageSchema, page_payload
+from app.db.models.v2_model import UserNotificationV2, UserV2
 from app.services.v2_notification_service import (
     list_preferences,
     list_notifications,
@@ -71,6 +73,47 @@ def notifications(
             limit=limit,
         )
     ]
+
+
+@router.get("/page", response_model=PageSchema[UserNotificationSchema])
+def notifications_page(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    unread_only: bool = Query(default=False),
+    severity: str | None = Query(default=None),
+    notification_type: str | None = Query(default=None),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    query = db.query(UserNotificationV2).filter(
+        UserNotificationV2.user_id == actor.id
+    )
+    if unread_only:
+        query = query.filter(UserNotificationV2.is_read.is_(False))
+    if severity:
+        query = query.filter(
+            UserNotificationV2.severity == severity.strip().upper()
+        )
+    if notification_type:
+        query = query.filter(
+            UserNotificationV2.notification_type == notification_type.strip().upper()
+        )
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        query = query.filter(or_(
+            UserNotificationV2.title.ilike(pattern),
+            UserNotificationV2.message.ilike(pattern),
+        ))
+    total = query.count()
+    rows = query.order_by(UserNotificationV2.created_at.desc()).offset(
+        (page - 1) * page_size
+    ).limit(page_size).all()
+    return page_payload(
+        [serialize_notification(item) for item in rows],
+        page=page, page_size=page_size, total=total,
+    )
 
 
 @router.get(

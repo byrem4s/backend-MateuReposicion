@@ -429,6 +429,13 @@ def test_catalog_contains_real_locations(client):
 def test_admin_can_create_warehouse_but_not_admin(client):
     owner = _login(client)
     headers = _auth(owner["access_token"])
+    users_page = client.get(
+        "/v2/users/page?page=1&page_size=1&search=owner",
+        headers=headers,
+    )
+    assert users_page.status_code == 200, users_page.text
+    assert users_page.json()["total"] == 1
+    assert users_page.json()["items"][0]["email"] == "owner@test.local"
     created_admin = client.post(
         "/v2/users",
         headers=headers,
@@ -545,6 +552,7 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
             "Cantidad",
             "MARCA",
             "SISTEMA_TALLE",
+            "FECHA_CORTE",
         ],
         [
             [
@@ -556,6 +564,7 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
                 3,
                 "Adidas",
                 "UK",
+                datetime(2026, 8, 12),
             ],
             [
                 "Calle 12",
@@ -566,6 +575,7 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
                 0,
                 "Adidas",
                 "UK",
+                datetime(2026, 8, 12),
             ],
         ],
     )
@@ -616,12 +626,53 @@ def test_centralized_excel_batch_generates_f8_and_analysis(client):
     )
     assert intelligence["alerts"][0]["recommendation"]
 
+    paged_batches = client.get(
+        "/v2/excel-batches/page?page=1&page_size=1&status=COMPLETED",
+        headers=headers,
+    )
+    assert paged_batches.status_code == 200, paged_batches.text
+    assert paged_batches.json()["total"] == 1
+    assert len(paged_batches.json()["items"]) == 1
+
+    paged_alerts = client.get(
+        (
+            "/v2/intelligence/alerts/page?page=1&page_size=1"
+            f"&batch_id={batch_id}&search=SKU-EXCEL-1"
+        ),
+        headers=headers,
+    )
+    assert paged_alerts.status_code == 200, paged_alerts.text
+    assert paged_alerts.json()["total"] == 1
+    assert paged_alerts.json()["items"][0]["sku"] == "SKU-EXCEL-1"
+
+    paged_products = client.get(
+        (
+            "/v2/intelligence/products/page?page=1&page_size=1"
+            f"&batch_id={batch_id}&status=UNRESOLVED"
+        ),
+        headers=headers,
+    )
+    assert paged_products.status_code == 200, paged_products.text
+    assert paged_products.json()["total"] == 1
+    assert paged_products.json()["items"][0]["residual_quantity"] == 3
+
     editable_f8 = client.get(
         f"/v2/excel-batches/{batch_id}/recommendations",
         headers=headers,
     )
     assert editable_f8.status_code == 200, editable_f8.text
     recommendation = editable_f8.json()["rows"][0]
+
+    paged_f8 = client.get(
+        (
+            f"/v2/excel-batches/{batch_id}/recommendations/page"
+            "?page=1&page_size=1&search=SKU-EXCEL-1"
+        ),
+        headers=headers,
+    )
+    assert paged_f8.status_code == 200, paged_f8.text
+    assert paged_f8.json()["total"] == 1
+    assert paged_f8.json()["items"][0]["id"] == recommendation["id"]
     assert editable_f8.json()["editable"] is True
     assert recommendation["quantity"] == 3
     assert recommendation["max_quantity"] == 3
@@ -1080,12 +1131,25 @@ def test_distribution_is_idempotent_and_targets_branch_notifications(client):
     assert branch_transfers.status_code == 200
     assert len(branch_transfers.json()) == 1
     assert branch_transfers.json()[0]["origin_branch"] == "Calle 12"
+    branch_transfers_page = client.get(
+        "/v2/transfers/page?page=1&page_size=1&view=PREPARE&search=SKU",
+        headers=_auth(manager["access_token"]),
+    )
+    assert branch_transfers_page.status_code == 200
+    assert branch_transfers_page.json()["total"] == 1
+    assert len(branch_transfers_page.json()["items"]) == 1
 
     branch_notifications = client.get(
         "/v2/notifications",
         headers=_auth(manager["access_token"]),
     )
     assert branch_notifications.status_code == 200
+    branch_notifications_page = client.get(
+        "/v2/notifications/page?page=1&page_size=1&unread_only=true",
+        headers=_auth(manager["access_token"]),
+    )
+    assert branch_notifications_page.status_code == 200
+    assert branch_notifications_page.json()["total"] >= 1
     assert {
         item["notification_type"]
         for item in branch_notifications.json()

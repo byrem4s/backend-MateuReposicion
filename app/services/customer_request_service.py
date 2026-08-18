@@ -1,3 +1,4 @@
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.authorization import UserRole
@@ -68,6 +69,88 @@ def list_customer_request_options(
             item["origin_branch"],
         ),
     )
+
+
+def list_customer_request_options_page(
+    db: Session,
+    *,
+    actor: UserV2,
+    page: int,
+    page_size: int,
+    search: str | None = None,
+    origin_branch_id: int | None = None,
+    category: str | None = None,
+) -> tuple[list[dict], int]:
+    destination_id = _requester_branch_id(actor)
+    latest_batch_id = (
+        db.query(ExcelStockRowV2.batch_id)
+        .join(ExcelBatchV2, ExcelBatchV2.id == ExcelStockRowV2.batch_id)
+        .order_by(ExcelBatchV2.updated_at.desc())
+        .limit(1)
+        .scalar()
+    )
+    if latest_batch_id is None:
+        return [], 0
+    query = db.query(ExcelStockRowV2).filter(
+        ExcelStockRowV2.batch_id == latest_batch_id,
+        ExcelStockRowV2.branch_id != destination_id,
+        ExcelStockRowV2.physical_stock > 0,
+    )
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        branch_ids = [
+            row[0] for row in db.query(BranchV2.id)
+            .filter(BranchV2.name.ilike(pattern)).all()
+        ]
+        query = query.filter(or_(
+            ExcelStockRowV2.sku.ilike(pattern),
+            ExcelStockRowV2.size.ilike(pattern),
+            ExcelStockRowV2.description.ilike(pattern),
+            ExcelStockRowV2.brand.ilike(pattern),
+            ExcelStockRowV2.branch_id.in_(branch_ids),
+        ))
+    if origin_branch_id is not None:
+        query = query.filter(ExcelStockRowV2.branch_id == origin_branch_id)
+    if category:
+        query = query.filter(
+            ExcelStockRowV2.category.ilike(f"%{category.strip()}%")
+        )
+    total = query.count()
+    rows = (
+        query.order_by(
+            ExcelStockRowV2.description.asc(),
+            ExcelStockRowV2.sku.asc(),
+            ExcelStockRowV2.size.asc(),
+            ExcelStockRowV2.branch_id.asc(),
+        )
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    branches = {
+        branch.id: branch
+        for branch in db.query(BranchV2).filter(BranchV2.active.is_(True)).all()
+    }
+    items = []
+    for row in rows:
+        origin = branches.get(row.branch_id)
+        if origin is None:
+            continue
+        available = _available_quantity(db, row)
+        if available < 1:
+            continue
+        items.append({
+            "origin_branch_id": origin.id,
+            "origin_branch": origin.name,
+            "sku": row.sku,
+            "size": row.size,
+            "description": row.description,
+            "brand": row.brand,
+            "category": row.category,
+            "available_quantity": available,
+        })
+    return items, total
 
 
 def create_customer_request(

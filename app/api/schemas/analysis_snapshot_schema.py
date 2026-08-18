@@ -2,10 +2,12 @@ from datetime import datetime
 
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class AnalysisSnapshotSchema(BaseModel):
+
+    model_config = ConfigDict(from_attributes=True)
 
     id: int
     execution_id: int
@@ -17,6 +19,3 @@ class AnalysisSnapshotSchema(BaseModel):
     activity_snapshot: Optional[Dict[str, Any]] = None
 
     created_at: datetime
-
-    class Config:
-        from_attributes = True

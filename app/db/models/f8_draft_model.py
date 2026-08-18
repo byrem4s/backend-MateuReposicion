@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import (
     Column,
@@ -12,6 +12,11 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 
 from app.db.base import Base
+
+
+def _utcnow_naive() -> datetime:
+    """Preserve the legacy naive-UTC columns without deprecated utcnow()."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class F8Draft(Base):
@@ -49,14 +54,14 @@ class F8Draft(Base):
 
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=_utcnow_naive,
         nullable=False
     )
 
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=_utcnow_naive,
+        onupdate=_utcnow_naive,
         nullable=False
     )
 
@@ -138,14 +143,14 @@ class F8DraftRow(Base):
 
     created_at = Column(
         DateTime,
-        default=datetime.utcnow,
+        default=_utcnow_naive,
         nullable=False
     )
 
     updated_at = Column(
         DateTime,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=_utcnow_naive,
+        onupdate=_utcnow_naive,
         nullable=False
     )
 

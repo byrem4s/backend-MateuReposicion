@@ -2,6 +2,7 @@ import hashlib
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -15,6 +16,7 @@ from app.api.schemas.auth_schema import (
     UserCreateSchema,
     UserSchema,
 )
+from app.api.schemas.pagination_schema import PageSchema, page_payload
 from app.api.schemas.v2_schema import (
     ApproveTransferSchema,
     BranchCreateSchema,
@@ -41,6 +43,7 @@ from app.db.models.v2_model import (
     BranchV2,
     BusinessRuleV2,
     RecommendationV2,
+    TransferV2,
     UserV2,
 )
 from app.engine.v2_optimizer import (
@@ -76,6 +79,7 @@ from app.services.v2_transfer_service import (
 from app.services.customer_request_service import (
     create_customer_request,
     list_customer_request_options,
+    list_customer_request_options_page,
 )
 
 
@@ -96,6 +100,41 @@ def users(
         serialize_user(user)
         for user in db.query(UserV2).order_by(UserV2.created_at.desc()).all()
     ]
+
+
+@router.get("/users/page", response_model=PageSchema[UserSchema])
+def users_page(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    role: str | None = Query(default=None),
+    active: bool | None = Query(default=None),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if actor.role not in {UserRole.SYSTEM_OWNER.value, UserRole.COMPANY_ADMIN.value}:
+        raise HTTPException(status_code=403, detail="Acceso denegado")
+    query = db.query(UserV2)
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        query = query.filter(or_(
+            UserV2.email.ilike(pattern),
+            UserV2.first_name.ilike(pattern),
+            UserV2.last_name.ilike(pattern),
+        ))
+    if role:
+        query = query.filter(UserV2.role == role.strip().upper())
+    if active is not None:
+        query = query.filter(UserV2.active.is_(active))
+    total = query.count()
+    rows = query.order_by(UserV2.created_at.desc()).offset(
+        (page - 1) * page_size
+    ).limit(page_size).all()
+    return page_payload(
+        [serialize_user(user) for user in rows],
+        page=page, page_size=page_size, total=total,
+    )
 
 
 @router.post(
@@ -444,6 +483,72 @@ def transfers(
     ]
 
 
+@router.get("/transfers/page", response_model=PageSchema[TransferSchema])
+def transfers_page(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=40, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    transfer_status: str | None = Query(default=None, alias="status"),
+    view: str | None = Query(default=None),
+    transfer_type: str | None = Query(default=None),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    query = db.query(TransferV2)
+    if actor.role == UserRole.BRANCH_MANAGER.value:
+        if actor.branch_id is None:
+            return page_payload([], page=page, page_size=page_size, total=0)
+        query = query.filter(or_(
+            TransferV2.origin_branch_id == actor.branch_id,
+            TransferV2.destination_branch_id == actor.branch_id,
+        ))
+    closed = {"COMPLETED", "REJECTED"}
+    normalized_view = (view or "").strip().upper()
+    if normalized_view == "ACTIVE":
+        query = query.filter(~TransferV2.status.in_(closed))
+    elif normalized_view == "CLOSED":
+        query = query.filter(TransferV2.status.in_(closed))
+    elif normalized_view == "PREPARE" and actor.branch_id is not None:
+        query = query.filter(
+            TransferV2.origin_branch_id == actor.branch_id,
+            ~TransferV2.status.in_(closed),
+        )
+    elif normalized_view == "RECEIVE" and actor.branch_id is not None:
+        query = query.filter(
+            TransferV2.destination_branch_id == actor.branch_id,
+            ~TransferV2.status.in_(closed),
+        )
+    if transfer_status:
+        query = query.filter(TransferV2.status == transfer_status.strip().upper())
+    if transfer_type:
+        query = query.filter(
+            TransferV2.transfer_type == transfer_type.strip().upper()
+        )
+    normalized_search = (search or "").strip()
+    if normalized_search:
+        pattern = f"%{normalized_search}%"
+        branch_ids = [
+            item[0] for item in db.query(BranchV2.id)
+            .filter(BranchV2.name.ilike(pattern)).all()
+        ]
+        query = query.filter(or_(
+            TransferV2.sku.ilike(pattern),
+            TransferV2.size.ilike(pattern),
+            TransferV2.public_id.ilike(pattern),
+            TransferV2.request_note.ilike(pattern),
+            TransferV2.origin_branch_id.in_(branch_ids),
+            TransferV2.destination_branch_id.in_(branch_ids),
+        ))
+    total = query.count()
+    rows = query.order_by(TransferV2.created_at.desc()).offset(
+        (page - 1) * page_size
+    ).limit(page_size).all()
+    return page_payload(
+        [serialize_transfer(db, transfer) for transfer in rows],
+        page=page, page_size=page_size, total=total,
+    )
+
+
 @router.get(
     "/customer-requests/options",
     response_model=list[CustomerRequestOptionSchema],
@@ -454,6 +559,32 @@ def customer_request_options(
 ):
     try:
         return list_customer_request_options(db, actor=actor)
+    except (LookupError, PermissionError, ValueError) as error:
+        _raise_domain_error(error)
+
+
+@router.get(
+    "/customer-requests/options/page",
+    response_model=PageSchema[CustomerRequestOptionSchema],
+)
+def customer_request_options_page(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=30, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=120),
+    origin_branch_id: int | None = Query(default=None),
+    category: str | None = Query(default=None, max_length=120),
+    actor: UserV2 = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        items, total = list_customer_request_options_page(
+            db, actor=actor, page=page, page_size=page_size,
+            search=search, origin_branch_id=origin_branch_id,
+            category=category,
+        )
+        return page_payload(
+            items, page=page, page_size=page_size, total=total,
+        )
     except (LookupError, PermissionError, ValueError) as error:
         _raise_domain_error(error)
 
